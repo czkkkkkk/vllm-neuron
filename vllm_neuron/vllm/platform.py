@@ -1756,6 +1756,35 @@ class NeuronPlatform(Platform):
 
         architectures = getattr(model_config.hf_config, "architectures", None) or []
 
+        # Model Runner V2 serves these multimodal checkpoints as text-only models.
+        # The Neuron model has no vision encoder, so an image or a video input
+        # gives wrong output. Set language_model_only, so vLLM rejects each
+        # image and video input and does not profile an encoder budget.
+        from vllm_neuron.vllm.model_runner_v2_policy import (
+            V2_TEXT_ONLY_MULTIMODAL_ARCHITECTURES,
+        )
+
+        text_only = mm_config is not None and bool(
+            V2_TEXT_ONLY_MULTIMODAL_ARCHITECTURES.intersection(architectures)
+        )
+        if text_only and (
+            getattr(mm_config, "mm_encoder_only", False)
+            or getattr(vllm_config, "ec_transfer_config", None) is not None
+        ):
+            raise ValueError(
+                f"{architectures[0]} runs text only on Neuron, so it has no "
+                "encoder pool. Remove --mm-encoder-only and the EC transfer "
+                "config."
+            )
+        if text_only and not mm_config.language_model_only:
+            logger.info(
+                "%s runs text only on Neuron. vLLM Neuron sets "
+                "language_model_only=True, so the server rejects image and video "
+                "inputs.",
+                architectures[0],
+            )
+            mm_config.language_model_only = True
+
         # Qwen3-ASR runs the Whisper mel/fbank extractor (torch.stft, OpenMP)
         # during multimodal encoder-budget profiling in scheduler init. Under
         # the default fork start method, the threaded STFT deadlocks in the

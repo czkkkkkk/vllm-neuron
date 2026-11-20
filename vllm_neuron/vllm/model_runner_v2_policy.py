@@ -57,6 +57,12 @@ V2_MULTIMODAL_ARCHITECTURES = frozenset(
     {"Qwen3VLForConditionalGeneration", "Qwen3ASRForConditionalGeneration"}
 )
 
+# Multimodal checkpoint architectures that the V2 runner serves as text-only
+# models. The Neuron model has no vision encoder. The platform sets
+# language_model_only for these architectures, so vLLM rejects each image and
+# video input.
+V2_TEXT_ONLY_MULTIMODAL_ARCHITECTURES = frozenset({"Qwen3_5ForConditionalGeneration"})
+
 # Neuron component data-parallel fields. These shard attention/embedding/MLP/LM-head work across cores
 # and are NOT covered by vLLM's data_parallel_size, so they are read from neuron_config directly.
 # draft_mlp_dp_size is not listed: it shards only the speculative draft's MLP, and the V2 runner
@@ -589,7 +595,12 @@ def get_neuron_model_runner_v2_policy(
             unsupported.append("encoder-decoder model")
             dense_generate = False
         if getattr(model_config, "multimodal_config", None) is not None:
-            if V2_MULTIMODAL_ARCHITECTURES.intersection(
+            if V2_TEXT_ONLY_MULTIMODAL_ARCHITECTURES.intersection(
+                _model_architectures(model_config)
+            ):
+                # V2 serves the language model only. This is a text model.
+                pass
+            elif V2_MULTIMODAL_ARCHITECTURES.intersection(
                 _model_architectures(model_config)
             ):
                 unsupported.extend(_v2_multimodal_unsupported_features(vllm_config))

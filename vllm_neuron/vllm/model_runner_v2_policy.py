@@ -555,6 +555,12 @@ def get_neuron_model_runner_v2_policy(
     scheduler_config = getattr(vllm_config, "scheduler_config", None)
     unsupported: list[str] = []
 
+    if model_config is not None and {
+        "Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration"
+    }.intersection(_model_architectures(model_config)):
+        if getattr(cache_config, "cache_dtype", "auto") not in ("auto", "bfloat16"):
+            unsupported.append("non-BF16 KV cache on Qwen3.8")
+
     dense_generate = model_config is not None
     is_pooling = False
     v2_default_moe = model_config is not None and bool(

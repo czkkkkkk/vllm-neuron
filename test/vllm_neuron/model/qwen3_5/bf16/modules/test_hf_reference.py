@@ -22,7 +22,7 @@ from transformers.models.qwen3_5 import (  # noqa: E402
 import vllm_neuron.model.qwen3_5.model_bf16 as model_bf16  # noqa: E402
 from vllm_neuron.model.qwen3_5.config import Qwen3_5TextConfig  # noqa: E402
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint  # noqa: E402
-from test.vllm_neuron.model.qwen3_5.bf16.modules.test_cache_binding import (  # noqa: E402
+from .test_cache_binding import (  # noqa: E402
     _single_rank,  # noqa: F401
     _state_views,
 )

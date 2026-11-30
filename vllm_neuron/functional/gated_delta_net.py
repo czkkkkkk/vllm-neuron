@@ -33,6 +33,13 @@ wrapped_gdn_decode = wrap_nki(nkilib_gdn_decode)
 _CONV_PREFILL_MAX_TOKENS = 8192 + 4 - 1
 _GDN_DECODE_EPS = 1e-6
 _NO_OP_GATE_INPUT = -1.0e4
+# The NKI prefill kernel (gdn_cte) computes the delta rule in chunks of this
+# many tokens from the start of each call. A call that starts on a multiple of
+# the chunk uses the same chunks as a longer call from token 0. Thus a
+# recurrent state saved there, and resumed later, gives the same output as a
+# cold prefill. A state saved off this grid makes the resumed call use other
+# chunks, and the output drifts from the cold prefill.
+GDN_PREFILL_CHUNK = CHUNK
 
 
 def l2norm(x: Tensor, dim: int = -1, eps: float = 1e-6) -> Tensor:

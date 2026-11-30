@@ -150,3 +150,17 @@ def test_explicit_layer_types_win_over_the_interval():
     config = Qwen3_5TextConfig.from_configs(_FakeHfConfig(data, nested=True))
     assert config.layer_types[0] == FULL_ATTENTION
     assert config.num_full_attention_layers == 1
+
+
+def test_outer_tokenizer_overrides_apply_to_the_text_decoder():
+    from types import SimpleNamespace
+
+    config = Qwen3_5TextConfig.from_configs(
+        SimpleNamespace(
+            text_config={"vocab_size": 32},
+            sampling_vocab_size=30,
+            suppressed_token_ids=[7, 9],
+        )
+    )
+    assert config.sampling_vocab_size == 30
+    assert config.suppressed_token_ids == (7, 9)

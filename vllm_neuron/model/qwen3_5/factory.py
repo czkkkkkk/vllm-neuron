@@ -75,6 +75,7 @@ class Qwen3_5ForConditionalGeneration(nn.Module):
                 num_prefill_checkpoint_blocks=(
                     layer.state_num_prefill_checkpoint_blocks
                 ),
+                prefill_checkpoint_alignment=layer.state_prefill_checkpoint_alignment,
                 num_heads=layer.state_num_heads,
                 tokens_per_state=layer.state_tokens_per_state,
                 tp_replicated=layer.state_tp_replicated,

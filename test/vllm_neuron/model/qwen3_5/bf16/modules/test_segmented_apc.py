@@ -8,6 +8,7 @@ import torch
 from vllm.v1.kv_cache_interface import MambaAttentionBackendEnum, MambaSpec
 
 import vllm_neuron.model.qwen3_5.model_bf16 as model_bf16
+from vllm_neuron.functional.gated_delta_net import GDN_PREFILL_CHUNK
 from vllm_neuron.model.kv_cache import RecurrentLayerSpec, carve_mamba_state_views
 from vllm_neuron.model.qwen3_5.config import (
     FULL_ATTENTION,
@@ -76,6 +77,7 @@ def _state_views(
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
         mamba_cache_mode="align",
         num_prefill_checkpoint_blocks=1,
+        prefill_checkpoint_alignment=64,
     )
     raw = torch.zeros(num_pages * page_size, dtype=torch.int8)
     return raw, carve_mamba_state_views(raw, spec)
@@ -90,7 +92,7 @@ def test_cache_spec_declares_one_aligned_prefill_checkpoint() -> None:
     )
 
     assert recurrent.state_num_prefill_checkpoint_blocks == 1
-    assert recurrent.state_prefill_checkpoint_alignment == 64
+    assert recurrent.state_prefill_checkpoint_alignment == GDN_PREFILL_CHUNK == 128
 
 
 def test_segmented_full_attention_reuses_the_first_chunk() -> None:
@@ -251,6 +253,85 @@ def test_aligned_prefill_writes_checkpoint_and_final_state() -> None:
         rtol=2e-4,
         atol=2e-4,
     )
+
+
+def _verify_metadata(each_token) -> dict[str, dict[str, object]]:
+    """Return verify metadata that reads page 1 and writes pages 2 to 4."""
+    return {
+        "layers.0.linear_attn": {
+            "block_table_tensor": torch.tensor([[1, 2, 3, 4]], dtype=torch.int32),
+            "recurrent_state_read_page_ids": torch.tensor([[1]], dtype=torch.int32),
+            "recurrent_state_write_page_ids": torch.tensor(
+                [[2, 3, 4]],
+                dtype=torch.int32,
+            ),
+            "recurrent_state_write_valid_mask": torch.tensor([[True, True, True]]),
+            "recurrent_state_cold": torch.tensor([False]),
+            model_bf16.RECURRENT_STATE_CHECKPOINT_EACH_TOKEN: each_token,
+        }
+    }
+
+
+def test_model_writes_each_token_state_when_the_metadata_asks() -> None:
+    """Write the state after each verified token to its write page."""
+    torch.manual_seed(44)
+    config = _config([LINEAR_ATTENTION])
+    paged = model_bf16.Qwen3_5Model(config)
+    reference = model_bf16.Qwen3_5Model(config)
+    for parameter in paged.parameters():
+        parameter.data.normal_(mean=0.0, std=0.05)
+    reference.load_state_dict(paged.state_dict())
+
+    layer_spec = model_bf16.build_qwen3_5_kv_spec(config, tp_size=1).layers[0]
+    _, views = _state_views(layer_spec, num_pages=5)
+    views[0][1].normal_(mean=0.0, std=0.05)
+    views[1][1].normal_(mean=0.0, std=0.05)
+    bases, layout = model_bf16.prepare_mamba_state_cache_access(views)
+    mixer = paged.layers[0].linear_attn
+    mixer.state_cache_bases = tuple(bases)
+    mixer.state_cache_layout = layout
+    mixer.state_cache_group = 0
+
+    initial_state = (
+        views[0][1].transpose(-1, -2).unsqueeze(0).clone(),
+        views[1][1].transpose(-1, -2).unsqueeze(0).clone(),
+    )
+    input_ids = torch.tensor([[3, 7, 11]])
+    positions = torch.arange(3).unsqueeze(0)
+    expected, states = reference(
+        input_ids,
+        positions,
+        linear_states={0: initial_state},
+        return_linear_states=True,
+        return_state_checkpoints=True,
+    )
+    actual = paged(input_ids, positions, _verify_metadata(True))
+
+    expected_conv, expected_recurrent = states[0]
+    torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-4)
+    for column, page in enumerate((2, 3, 4)):
+        torch.testing.assert_close(
+            views[0][page], expected_conv[0, column].transpose(-1, -2)
+        )
+        torch.testing.assert_close(
+            views[1][page],
+            expected_recurrent[0, column].transpose(-1, -2),
+            rtol=2e-4,
+            atol=2e-4,
+        )
+
+
+def test_model_rejects_a_non_bool_per_token_checkpoint_flag() -> None:
+    """Reject a per-token checkpoint flag that is not a bool."""
+    model = model_bf16.Qwen3_5Model(_config([LINEAR_ATTENTION]))
+
+    with pytest.raises(TypeError, match="per-token checkpoint flag is not a bool"):
+        model(
+            torch.tensor([[3, 7, 11]]),
+            torch.arange(3).unsqueeze(0),
+            _verify_metadata(torch.tensor(True)),
+            return_linear_states=True,
+        )
 
 
 def test_model_rejects_a_non_tensor_checkpoint_offset() -> None:

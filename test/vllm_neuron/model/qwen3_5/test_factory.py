@@ -137,3 +137,23 @@ def test_runner_policy_restricts_qwen_kv_cache_to_bf16(cache_dtype):
     reason = "non-BF16 KV cache on Qwen3.8"
     assert (reason in unsupported("Qwen3_5ForCausalLM")) == (cache_dtype == "fp8")
     assert reason not in unsupported("LlamaForCausalLM")
+
+
+@pytest.mark.parametrize("mode", ["none", "align"])
+def test_multimodal_checkpoint_uses_v2_for_text_generation(mode):
+    from vllm_neuron.vllm.model_runner_v2_policy import (
+        get_neuron_model_runner_v2_policy,
+    )
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architectures=["Qwen3_5ForConditionalGeneration"],
+            runner_type="generate",
+            is_hybrid=True,
+            multimodal_config=SimpleNamespace(),
+        ),
+        cache_config=SimpleNamespace(cache_dtype="bfloat16", mamba_cache_mode=mode),
+    )
+    policy = get_neuron_model_runner_v2_policy(config)
+    assert policy.unsupported_features == ()
+    assert policy.default_enabled

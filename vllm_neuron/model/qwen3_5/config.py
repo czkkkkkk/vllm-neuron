@@ -51,6 +51,8 @@ class Qwen3_5TextConfig:
 
     # Backbone.
     vocab_size: int = 248320
+    sampling_vocab_size: int | None = None
+    suppressed_token_ids: tuple[int, ...] = ()
     hidden_size: int = 5120
     intermediate_size: int = 17408
     num_hidden_layers: int = 64
@@ -61,10 +63,6 @@ class Qwen3_5TextConfig:
     rms_norm_eps: float = 1e-6
     max_position_embeddings: int = 262144
     tie_word_embeddings: bool = False
-
-    # Optional static token restrictions, applied before sampling and scoring.
-    sampling_vocab_size: int | None = None
-    suppressed_token_ids: tuple[int, ...] = ()
 
     # Full-attention layers.
     attention_bias: bool = False
@@ -177,8 +175,16 @@ class Qwen3_5TextConfig:
         defaults = cls()
         return cls(
             vocab_size=raw.get("vocab_size", defaults.vocab_size),
-            sampling_vocab_size=getattr(hf_config, "sampling_vocab_size", None),
-            suppressed_token_ids=tuple(getattr(hf_config, "suppressed_token_ids", ())),
+            sampling_vocab_size=getattr(
+                hf_config, "sampling_vocab_size", raw.get("sampling_vocab_size")
+            ),
+            suppressed_token_ids=tuple(
+                getattr(
+                    hf_config,
+                    "suppressed_token_ids",
+                    raw.get("suppressed_token_ids", ()),
+                )
+            ),
             hidden_size=raw.get("hidden_size", defaults.hidden_size),
             intermediate_size=raw.get("intermediate_size", defaults.intermediate_size),
             num_hidden_layers=raw.get("num_hidden_layers", defaults.num_hidden_layers),

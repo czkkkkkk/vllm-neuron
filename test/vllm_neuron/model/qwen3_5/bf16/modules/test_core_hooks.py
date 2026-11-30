@@ -280,6 +280,7 @@ def test_mlp_torch_path_matches_the_projection_formula():
 @pytest.mark.parametrize("tp_rank,expected_token", [(0, 3), (1, 0)])
 def test_vocab_restrictions_before_sampling(tp_rank, expected_token):
     """Masked IDs are global; the compiled model takes TP rank as an input."""
+
     class Backbone(nn.Module):
         def forward(self, input_ids, *args, **kwargs):
             return torch.arange(4, dtype=torch.float32).expand(*input_ids.shape, 4)
@@ -291,8 +292,7 @@ def test_vocab_restrictions_before_sampling(tp_rank, expected_token):
     model = model_bf16.Qwen3_5ForCausalLM.__new__(model_bf16.Qwen3_5ForCausalLM)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(vocab_size=8)
-    model.sampling_vocab_size = 6
-    model.suppressed_token_ids = (5,)
+    model.vocabulary = model_bf16.SamplingVocabulary(6, (5,))
     model.return_mtp_hidden_states = False
     model.on_device_sampling_config = {}
     model._gather_logits = False

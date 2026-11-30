@@ -27,7 +27,9 @@ projection computes ``x @ weight``. The checkpoint stores each tensor as
 ``is_storage_transposed=True`` to transpose the checkpoint tensor during load.
 """
 
+from collections.abc import Callable, Iterable
 import logging
+from typing import ClassVar, Literal
 
 import torch
 import torch.nn.functional as F
@@ -45,6 +47,7 @@ from vllm.v1.kv_cache_interface import MambaAttentionBackendEnum
 
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
+from vllm_neuron.functional.sampling_vocabulary import SamplingVocabulary
 from vllm_neuron.functional.attention.o_proj import (
     _can_use_kernel as _o_proj_kernel_can_run,
 )
@@ -52,6 +55,7 @@ from vllm_neuron.functional.attention.qkv import (
     _can_use_qkv_kernel as _qkv_kernel_can_run,
 )
 from vllm_neuron.functional.gated_delta_net import (
+    GDN_PREFILL_CHUNK,
     build_gdn_mask_pack,
     chunked_gated_delta_rule,
     gdn_conv1d,
@@ -70,6 +74,7 @@ from vllm_neuron.functional.recurrent_state import (
     write_mamba_state_pages_grouped,
 )
 from vllm_neuron.model.kv_cache import (
+    RECURRENT_STATE_CHECKPOINT_EACH_TOKEN,
     KVSpec,
     LayerSpec,
     MambaStateViewLayout,
@@ -89,8 +94,27 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 from .config import FULL_ATTENTION, LINEAR_ATTENTION, Qwen3_5TextConfig
+from .recurrent_cache import (
+    _Qwen3_5RecurrentGroupReader,
+    _Qwen3_5RecurrentGroupUnpacker,
+    _Qwen3_5RecurrentGroupWriter,
+    _call_compiled_recurrent_group,
+    _drain_compiled_marker,
+    _log_recurrent_pool_layout,
+)
+
+_drain_compiled_decoder_layer_marker = _drain_compiled_marker
+_drain_compiled_recurrent_marker = _drain_compiled_marker
 
 logger = logging.getLogger(__name__)
+
+# A recurrent pool queues the reader and unpacker, while the surrounding V2
+# graph breaks can also leave metadata and parent-graph fragments in flight.
+# Drain after four pools so the explicit regions use at most eight entries of
+# the default 32-entry NRT queue and leave headroom for that surrounding work.
+_RECURRENT_QUEUE_DRAIN_INTERVAL = 4
+_DECODER_LAYER_QUEUE_DRAIN_INTERVAL = 8
+
 
 # The checkpoint stores the text weights under this prefix.
 HF_TEXT_PREFIX = "model.language_model"
@@ -196,7 +220,9 @@ def build_qwen3_5_kv_spec(config: Qwen3_5TextConfig, tp_size: int) -> KVSpec:
                 state_names=("conv", "recurrent"),
                 state_backend_type=MambaAttentionBackendEnum.GDN_ATTN,
                 state_num_prefill_checkpoint_blocks=1,
-                state_prefill_checkpoint_alignment=64,
+                # Save and resume the state only on the chunk grid of the
+                # GDN prefill kernel, so a resume matches a cold prefill.
+                state_prefill_checkpoint_alignment=GDN_PREFILL_CHUNK,
             )
         )
     return KVSpec(layers=layers)
@@ -1249,6 +1275,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise TypeError(
                 "The GDN cold-state mask is not a tensor. Pass a tensor or None."
             )
+        page_ids = page_ids.to(torch.int32)
+        if cold is not None:
+            cold = cold.to(torch.bool)
         return self.state_cache_layout, page_ids, cold
 
     @staticmethod
@@ -1277,6 +1306,30 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         tuple[torch.Tensor, torch.Tensor],
     ]:
         """Return the cache layout, selected write pages, and packed state."""
+        layout, page_ids, native_state = self.paged_state_write_request(
+            attn_metadata,
+            state,
+        )
+        conv_state, recurrent_state = native_state
+        return (
+            layout,
+            page_ids,
+            (
+                conv_state.transpose(-1, -2).contiguous(),
+                recurrent_state.transpose(-1, -2).contiguous(),
+            ),
+        )
+
+    def paged_state_write_request(
+        self,
+        attn_metadata: dict[str, object],
+        state: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[
+        MambaStateViewLayout,
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor],
+    ]:
+        """Return the cache target and state in the GDN module layout."""
         if not self.state_cache_bases:
             raise ValueError(
                 "The GDN recurrent cache is not bound. Bind the state cache first."
@@ -1286,15 +1339,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise TypeError(
                 "The GDN write page IDs are not a tensor. Pass recurrent write pages."
             )
-        conv_state, recurrent_state = state
-        return (
-            self.state_cache_layout,
-            page_ids,
-            (
-                conv_state.transpose(-1, -2).contiguous(),
-                recurrent_state.transpose(-1, -2).contiguous(),
-            ),
-        )
+        return self.state_cache_layout, page_ids.to(torch.int32), state
 
     def forward(
         self,
@@ -1343,6 +1388,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             checkpoint_offsets=checkpoint_offsets,
         )
         mixed_qkv = mixed_qkv.transpose(1, 2)
+        if token_valid_mask is not None:
+            # Invalid key or value projections can make the saved state non-finite.
+            mixed_qkv = torch.where(
+                token_valid_mask.unsqueeze(-1),
+                mixed_qkv,
+                torch.zeros_like(mixed_qkv),
+            )
         query, key, value = torch.split(
             mixed_qkv,
             [self.key_dim_per_rank, self.key_dim_per_rank, self.value_dim_per_rank],
@@ -1701,6 +1753,119 @@ class Qwen3_5Model(nn.Module):
             config.rms_norm_eps,
             config.torch_dtype,
         )
+        self._force_decoder_layer_queue_drain = False
+        self._recurrent_region_compiler: Callable[[nn.Module], nn.Module] | None = None
+        self._recurrent_group_layers: dict[int, tuple[int, ...]] = {}
+        self._compiled_recurrent_readers: dict[int, nn.Module] = {}
+        self._compiled_recurrent_writers: dict[int, nn.Module] = {}
+        self._compiled_recurrent_unpackers: dict[int, nn.Module] = {}
+
+    def prepare_neuron_compile_regions(
+        self,
+        compile_region: Callable[[nn.Module], nn.Module],
+    ) -> None:
+        """Register the compiler for recurrent cache child graphs."""
+        self._recurrent_region_compiler = compile_region
+        self._build_recurrent_compile_regions()
+
+    def _build_recurrent_compile_regions(self) -> None:
+        """Build the reader, unpacker, and writer of each physical recurrent pool.
+
+        Pools with the same state layout and layer count share one region of
+        each kind, because the carrier is a graph input. Qwen3.8-27B has 16
+        pools of three layers, so it compiles three regions for each bucket.
+        """
+        compile_region = self._recurrent_region_compiler
+        if compile_region is None:
+            return
+
+        groups: dict[int, list[tuple[int, Qwen3_5GatedDeltaNet]]] = {}
+        for layer_idx, (layer, layer_type) in enumerate(
+            zip(self.layers, self.config.layer_types, strict=True)
+        ):
+            if layer_type != LINEAR_ATTENTION:
+                continue
+            mixer = layer.linear_attn
+            group = mixer.state_cache_group
+            if group is None or not mixer.state_cache_bases:
+                continue
+            groups.setdefault(group, []).append((layer_idx, mixer))
+
+        if not groups:
+            return
+
+        group_layers: dict[int, tuple[int, ...]] = {}
+        readers: dict[int, nn.Module] = {}
+        writers: dict[int, nn.Module] = {}
+        unpackers: dict[int, nn.Module] = {}
+        unpackers_by_layer_count: dict[int, nn.Module] = {}
+        readers_by_signature: dict[tuple[MambaStateViewLayout, int], nn.Module] = {}
+        writers_by_signature: dict[tuple[MambaStateViewLayout, int], nn.Module] = {}
+        for group, entries in groups.items():
+            entries.sort(key=lambda item: item[0])
+            layer_indices = tuple(layer_idx for layer_idx, _mixer in entries)
+            num_layers = len(layer_indices)
+            first_mixer = entries[0][1]
+            if any(len(mixer.state_cache_bases) != 1 for _, mixer in entries):
+                raise ValueError(
+                    "A Qwen3.8 recurrent compile region has more than one carrier "
+                    "base. Bind one physical cache pool to each region."
+                )
+            storage_keys = {
+                (
+                    mixer.state_cache_bases[0].device,
+                    mixer.state_cache_bases[0].untyped_storage()._cdata,
+                )
+                for _, mixer in entries
+            }
+            if len(storage_keys) != 1:
+                raise ValueError(
+                    "A Qwen3.8 recurrent compile region has different cache pools. "
+                    "Bind the layers to one physical cache pool."
+                )
+            if any(
+                mixer.state_cache_layout != first_mixer.state_cache_layout
+                for _, mixer in entries[1:]
+            ):
+                raise ValueError(
+                    "A Qwen3.8 recurrent compile region has different state layouts. "
+                    "Use one state layout for all layers in the pool."
+                )
+
+            group_layers[group] = layer_indices
+            if num_layers not in unpackers_by_layer_count:
+                unpackers_by_layer_count[num_layers] = compile_region(
+                    _Qwen3_5RecurrentGroupUnpacker(num_layers)
+                )
+            unpackers[group] = unpackers_by_layer_count[num_layers]
+            signature = (first_mixer.state_cache_layout, num_layers)
+            if signature not in readers_by_signature:
+                readers_by_signature[signature] = compile_region(
+                    _Qwen3_5RecurrentGroupReader(*signature)
+                )
+                writers_by_signature[signature] = compile_region(
+                    _Qwen3_5RecurrentGroupWriter(*signature)
+                )
+            readers[group] = readers_by_signature[signature]
+            writers[group] = writers_by_signature[signature]
+
+        self._recurrent_group_layers = group_layers
+        self._compiled_recurrent_readers = readers
+        self._compiled_recurrent_writers = writers
+        self._compiled_recurrent_unpackers = unpackers
+        logger.info(
+            "Prepared the recurrent cache compile regions of %d Qwen3.8 pools: "
+            "%d readers, %d unpackers, and %d writers.",
+            len(group_layers),
+            len(readers_by_signature),
+            len(unpackers_by_layer_count),
+            len(writers_by_signature),
+        )
+        _log_recurrent_pool_layout(
+            logger,
+            group_layers,
+            self.config.layer_types,
+        )
 
     def read_recurrent_states(
         self,
@@ -1727,20 +1892,86 @@ class Qwen3_5Model(nn.Module):
             entries.append((layer_idx, mixer, attn_metadata[layer_name]))
 
         states = {}
-        for bases, entries in grouped.values():
-            pages = read_mamba_state_pages_grouped(
-                bases,
-                [
+        compiled_readers = getattr(self, "_compiled_recurrent_readers", {})
+        compiled_unpackers = getattr(self, "_compiled_recurrent_unpackers", {})
+        queued_compiled_groups = 0
+        last_read_marker = None
+        for group, (bases, entries) in grouped.items():
+            reader = compiled_readers.get(group)
+            unpacker = compiled_unpackers.get(group)
+            if reader is not None and unpacker is None:
+                raise RuntimeError(
+                    f"Recurrent cache group {group} has no compiled unpacker. "
+                    "Prepare the recurrent compile regions before execution."
+                )
+            states_are_native = reader is not None
+            if reader is None:
+                pages = read_mamba_state_pages_grouped(
+                    bases,
+                    tuple(
+                        mixer.paged_state_read_request(metadata)
+                        for _layer_idx, mixer, metadata in entries
+                    ),
+                )
+            else:
+                entries.sort(key=lambda item: item[0])
+                actual_layers = tuple(
+                    layer_idx for layer_idx, _mixer, _metadata in entries
+                )
+                group_layers = getattr(self, "_recurrent_group_layers", {})
+                if actual_layers != group_layers[group]:
+                    raise RuntimeError(
+                        f"Recurrent cache group {group} changed its layer order. "
+                        "Bind the cache again before execution."
+                    )
+                requests = [
                     mixer.paged_state_read_request(metadata)
                     for _layer_idx, mixer, metadata in entries
-                ],
-            )
+                ]
+                cold_masks = [
+                    (
+                        cold
+                        if cold is not None
+                        else torch.zeros(
+                            block_table.shape[0],
+                            dtype=torch.bool,
+                            device=block_table.device,
+                        )
+                    )
+                    for _layout, block_table, cold in requests
+                ]
+                flat_pages = _call_compiled_recurrent_group(
+                    reader,
+                    bases[0],
+                    *(request[1] for request in requests),
+                    *cold_masks,
+                )
+                flat_pages = _call_compiled_recurrent_group(
+                    unpacker,
+                    *flat_pages,
+                )
+                queued_compiled_groups += 1
+                last_read_marker = flat_pages[0]
+                if queued_compiled_groups == _RECURRENT_QUEUE_DRAIN_INTERVAL:
+                    _drain_compiled_recurrent_marker(last_read_marker)
+                    queued_compiled_groups = 0
+                    last_read_marker = None
+                pages = [
+                    flat_pages[index : index + 2]
+                    for index in range(0, len(flat_pages), 2)
+                ]
             for (layer_idx, mixer, _metadata), layer_pages in zip(
                 entries,
                 pages,
                 strict=True,
             ):
-                states[layer_idx] = mixer.unpack_paged_state(layer_pages)
+                states[layer_idx] = (
+                    tuple(layer_pages)
+                    if states_are_native
+                    else mixer.unpack_paged_state(layer_pages)
+                )
+        if last_read_marker is not None:
+            _drain_compiled_recurrent_marker(last_read_marker)
         return states
 
     def write_recurrent_states(
@@ -1761,10 +1992,55 @@ class Qwen3_5Model(nn.Module):
             if group_key not in grouped:
                 grouped[group_key] = (mixer.state_cache_bases, [])
             bases, entries = grouped[group_key]
-            entries.append(mixer.paged_state_update(attn_metadata[layer_name], state))
+            entries.append(
+                (
+                    layer_idx,
+                    mixer,
+                    attn_metadata[layer_name],
+                    state,
+                )
+            )
 
-        for bases, updates in grouped.values():
-            write_mamba_state_pages_grouped(bases, updates)
+        queued_compiled_groups = 0
+        last_write_marker = None
+        for group, (bases, entries) in grouped.items():
+            compiled_writers = getattr(self, "_compiled_recurrent_writers", {})
+            writer = compiled_writers.get(group)
+            if writer is None:
+                write_mamba_state_pages_grouped(
+                    bases,
+                    tuple(
+                        mixer.paged_state_update(metadata, state)
+                        for _layer_idx, mixer, metadata, state in entries
+                    ),
+                )
+                continue
+
+            entries.sort(key=lambda item: item[0])
+            actual_layers = tuple(layer_idx for layer_idx, *_rest in entries)
+            group_layers = getattr(self, "_recurrent_group_layers", {})
+            if actual_layers != group_layers[group]:
+                raise RuntimeError(
+                    f"Recurrent cache group {group} changed its layer order. "
+                    "Bind the cache again before execution."
+                )
+            updates = [
+                mixer.paged_state_write_request(metadata, state)
+                for _layer_idx, mixer, metadata, state in entries
+            ]
+            last_write_marker = _call_compiled_recurrent_group(
+                writer,
+                *(state for update in updates for state in update[2]),
+                bases[0],
+                *(update[1] for update in updates),
+            )
+            queued_compiled_groups += 1
+            if queued_compiled_groups == _RECURRENT_QUEUE_DRAIN_INTERVAL:
+                _drain_compiled_recurrent_marker(last_write_marker)
+                queued_compiled_groups = 0
+                last_write_marker = None
+        if last_write_marker is not None:
+            _drain_compiled_recurrent_marker(last_write_marker)
 
     def forward(
         self,
@@ -1886,6 +2162,21 @@ class Qwen3_5Model(nn.Module):
         next_states = {}
         linear_states = {} if linear_states is None else linear_states
         collect_linear_states = return_linear_states or use_paged_recurrent_cache
+        drain_decoder_layers = getattr(
+            self,
+            "_force_decoder_layer_queue_drain",
+            False,
+        )
+        if (
+            not drain_decoder_layers
+            and use_paged_recurrent_cache
+            and bool(getattr(self, "_compiled_recurrent_readers", {}))
+        ):
+            # Explicit recurrent regions make each decoder layer a standalone
+            # child graph in both compile-cache modes. Bound their queue on
+            # every step: prefill, decode, and speculative verification.
+            drain_decoder_layers = True
+        queued_decoder_layers = 0
         for layer_idx, (layer, layer_type) in enumerate(
             zip(self.layers, self.config.layer_types, strict=True)
         ):
@@ -1899,7 +2190,19 @@ class Qwen3_5Model(nn.Module):
             )
             if layer_type == LINEAR_ATTENTION and collect_linear_states:
                 layer_checkpoint_offsets = checkpoint_offsets
+                layer_state_checkpoints = return_state_checkpoints
                 if layer_metadata is not None:
+                    # A speculative verify step asks for one checkpoint per
+                    # verified token in the cache metadata.
+                    each_token = layer_metadata.get(
+                        RECURRENT_STATE_CHECKPOINT_EACH_TOKEN, False
+                    )
+                    if not isinstance(each_token, bool):
+                        raise TypeError(
+                            "The GDN per-token checkpoint flag is not a bool. "
+                            "Pass True or False."
+                        )
+                    layer_state_checkpoints = layer_state_checkpoints or each_token
                     metadata_offsets = layer_metadata.get(
                         "recurrent_state_prefill_checkpoint_offsets"
                     )
@@ -1927,7 +2230,7 @@ class Qwen3_5Model(nn.Module):
                     token_valid_mask,
                     linear_state=linear_states.get(layer_idx),
                     return_linear_state=True,
-                    return_state_checkpoints=return_state_checkpoints,
+                    return_state_checkpoints=layer_state_checkpoints,
                     checkpoint_offsets=layer_checkpoint_offsets,
                 )
                 next_states[layer_idx] = next_state
@@ -1940,6 +2243,13 @@ class Qwen3_5Model(nn.Module):
                     position_ids,
                     token_valid_mask,
                 )
+            if drain_decoder_layers:
+                queued_decoder_layers += 1
+                if queued_decoder_layers == _DECODER_LAYER_QUEUE_DRAIN_INTERVAL:
+                    _drain_compiled_decoder_layer_marker(hidden_states)
+                    queued_decoder_layers = 0
+        if drain_decoder_layers and queued_decoder_layers:
+            _drain_compiled_decoder_layer_marker(hidden_states)
         hidden_states = self.norm(hidden_states)
         if use_paged_recurrent_cache:
             self.write_recurrent_states(attn_metadata, next_states)
@@ -1951,7 +2261,12 @@ class Qwen3_5Model(nn.Module):
 class Qwen3_5ForCausalLM(nn.Module):
     """Qwen3.8 hybrid text model with a language-model head."""
 
+    neuron_compile_fullgraph = False
+    uses_explicit_neuron_compile_regions = True
     backbone_cls = Qwen3_5Model
+    # The GDN layers write one state per verified token when the verify
+    # metadata asks for it. Model Runner V2 checks this before it serves MTP.
+    supports_recurrent_state_checkpoints: ClassVar[Literal[True]] = True
 
     def __init__(self, config: Qwen3_5TextConfig, neuron_config: NeuronConfig | None):
         super().__init__()
@@ -1961,12 +2276,18 @@ class Qwen3_5ForCausalLM(nn.Module):
         self.world_size = self.tp_group.world_size
         self.rank = self.tp_group.rank_in_group
         self._validate_tensor_parallel_degree()
-        limit = config.sampling_vocab_size
-        if limit is not None and not 0 < limit <= config.vocab_size:
-            raise ValueError("sampling_vocab_size must be within the checkpoint vocabulary")
-        self.sampling_vocab_size = config.vocab_size if limit is None else limit
-        self.suppressed_token_ids = tuple(sorted(set(config.suppressed_token_ids)))
 
+        self.vocabulary = SamplingVocabulary(
+            config.sampling_vocab_size, config.suppressed_token_ids
+        )
+        self.sampling_vocab_size = (
+            self.vocabulary.size
+            if self.vocabulary.size is not None
+            else config.vocab_size
+        )
+        self.suppressed_token_ids = self.vocabulary.suppressed
+        if self.sampling_vocab_size > config.vocab_size:
+            raise ValueError("sampling_vocab_size exceeds the model vocabulary")
         self.language_model = self.backbone_cls(config)
         self.on_device_sampling_config = (
             neuron_config.on_device_sampling_config if neuron_config else None
@@ -2038,6 +2359,13 @@ class Qwen3_5ForCausalLM(nn.Module):
         """Return the framework-owned hybrid cache specification."""
         return build_qwen3_5_kv_spec(self.config, self.world_size)
 
+    def prepare_neuron_compile_regions(
+        self,
+        compile_region: Callable[[nn.Module], nn.Module],
+    ) -> None:
+        """Give the text backbone the recurrent region compiler."""
+        self.language_model.prepare_neuron_compile_regions(compile_region)
+
     def bind_kv_cache(self, kv_caches: dict[str, list[torch.Tensor]]) -> None:
         """Bind framework-owned attention and recurrent cache pages."""
         recurrent_cache_groups = {}
@@ -2075,6 +2403,13 @@ class Qwen3_5ForCausalLM(nn.Module):
                 storage_key,
                 len(recurrent_cache_groups),
             )
+        build_regions = getattr(
+            self.language_model,
+            "_build_recurrent_compile_regions",
+            None,
+        )
+        if build_regions is not None:
+            build_regions()
 
     @torch.no_grad()
     def forward(
@@ -2088,10 +2423,19 @@ class Qwen3_5ForCausalLM(nn.Module):
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
         rotary_position_ids: torch.Tensor | None = None,
-        return_state_checkpoints: bool = False,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
-        """Run the BF16 model and return logits or sampled tokens."""
+        """Run the BF16 model and return logits or sampled tokens.
+
+        A speculative verify step asks for the recurrent state after each
+        verified token through ``RECURRENT_STATE_CHECKPOINT_EACH_TOKEN`` in the
+        recurrent cache metadata, not through an argument.
+        """
+        if "return_state_checkpoints" in kwargs:
+            raise TypeError(
+                "Qwen3.8 forward takes no return_state_checkpoints argument. Set "
+                "RECURRENT_STATE_CHECKPOINT_EACH_TOKEN in the recurrent metadata."
+            )
         del kwargs
         if positions is None:
             if input_ids.ndim != 2:
@@ -2108,25 +2452,25 @@ class Qwen3_5ForCausalLM(nn.Module):
             attn_metadata,
             rotary_position_ids=rotary_position_ids,
             rank=rank,
-            return_state_checkpoints=return_state_checkpoints,
         )
         flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
-        if sampling_positions is not None:
-            hidden_states = torch.index_select(flat_hidden, dim=0, index=sampling_positions)
-        logits = self.lm_head(hidden_states)
-        if self.sampling_vocab_size < self.config.vocab_size or self.suppressed_token_ids:
-            width = logits.shape[-1]
-            ids = torch.arange(width, dtype=torch.int32, device=logits.device)
-            if width < self.config.vocab_size:
-                if rank is None:
-                    raise ValueError("A TP rank tensor is required to mask a vocabulary shard")
-                ids = ids + rank * width
-            allowed = ids < self.sampling_vocab_size
-            for banned in self.suppressed_token_ids:
-                allowed = allowed & (ids != banned)
-            logits = logits.masked_fill(~allowed, -torch.inf)
+        if sampling_positions is None:
+            logits = self.vocabulary.mask(
+                self.lm_head(hidden_states), self.config.vocab_size, rank
+            )
+            if self.return_mtp_hidden_states:
+                return logits, flat_hidden
+            return logits
 
-        if sampling_positions is None or self.on_device_sampling_config is None:
+        hidden_states = torch.index_select(
+            flat_hidden,
+            dim=0,
+            index=sampling_positions,
+        )
+        logits = self.vocabulary.mask(
+            self.lm_head(hidden_states), self.config.vocab_size, rank
+        )
+        if self.on_device_sampling_config is None:
             if self.return_mtp_hidden_states:
                 return logits, flat_hidden
             return logits
@@ -2177,16 +2521,7 @@ class Qwen3_5ForCausalLM(nn.Module):
             device,
         ).state_dict
 
-        # The loader casts each tensor to the dtype of its parameter. Read the
-        # stored dtypes, so that an FP8 tensor cannot load into a BF16
-        # parameter without its scale.
-        stored = checkpoint.tensor_dtypes()
-        fp8_keys = sorted(
-            key
-            for source in mappings.values()
-            for key in (source if isinstance(source, list) else [source])
-            if stored.get(key, "").startswith("F8")
-        )
+        fp8_keys = stored_fp8_keys(checkpoint, mappings)
         if fp8_keys:
             raise ValueError(
                 f"The checkpoint stores {len(fp8_keys)} tensors in FP8, for "
@@ -2203,6 +2538,27 @@ class Qwen3_5ForCausalLM(nn.Module):
                 rank_sharded[name] = tensor.to(target_dtype)
 
         self.load_state_dict(rank_sharded, strict=False, assign=True)
+
+
+def stored_fp8_keys(
+    checkpoint: SafetensorsCheckpoint,
+    mappings: dict[str, str | list[str]],
+    names: Iterable[str] | None = None,
+) -> list[str]:
+    """Return the checkpoint tensors in FP8 that load into the named parameters.
+
+    The loader casts each tensor to the dtype of its parameter, and the cast
+    drops the FP8 scale. Read the stored dtypes to find an FP8 tensor for a
+    parameter that keeps no FP8 data. When ``names`` is ``None``, check all the
+    mapped parameters.
+    """
+    stored = checkpoint.tensor_dtypes()
+    selected = mappings if names is None else names
+    keys = []
+    for name in selected:
+        source = mappings.get(name, ())
+        keys.extend(source if isinstance(source, list) else [source])
+    return sorted(key for key in keys if stored.get(key, "").startswith("F8"))
 
 
 def build_weight_mappings(config: Qwen3_5TextConfig) -> dict[str, str | list[str]]:

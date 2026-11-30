@@ -31,6 +31,7 @@ def sample(
     gather_group: ProcessGroup | None = None,
     tp_rank: Tensor | None = None,
     capture_topk: bool = False,
+    full_vocab_gumbel: bool = False,
 ) -> Tensor:
     """
     Sample tokens from logits with per-request parameters.
@@ -71,6 +72,10 @@ def sample(
             all2all_group is provided. Default: None.
         tp_rank: TP rank as a scalar tensor (int32). Passed to distributed
             topk to avoid baking rank as a compilation constant. Default: None.
+        full_vocab_gumbel: If True, sample every row exactly from
+            softmax(logits / temperature) over the whole vocabulary with the
+            Gumbel-max trick and ignore top_k/top_p (callers must not request
+            them). Rows with temperature < eps stay greedy. Default: False.
 
     Returns:
         Tensor of sampled token indices with shape [batch_size].
@@ -103,6 +108,9 @@ def sample(
         # Cast to int32 so that sampled token ids can be fed into embedding layer
         # (NKI kernels may return uint32 indices)
         return _argmax_sample(logits, tp_group).to(torch.int32)
+
+    if full_vocab_gumbel:
+        return _gumbel_sample(logits, temperature, tp_group, tp_rank).to(torch.int32)
 
     # Derive dp_degree from all2all_group if provided
     if all2all_group is not None:
@@ -313,6 +321,54 @@ def _multinomial(probs: Tensor, deterministic: bool = False) -> Tensor:
     else:
         rand = torch.rand(probs.shape[:-1], device=probs.device, dtype=probs.dtype)
     return torch.sum(rand.unsqueeze(-1) > cdf, dim=-1)
+
+
+def _gumbel_sample(
+    logits: Tensor,
+    temperature: Tensor,
+    process_group: ProcessGroup | None,
+    tp_rank: Tensor | None,
+) -> Tensor:
+    """Sample exactly from softmax(logits / T) over the full vocabulary (Gumbel-max).
+
+    argmax_i(logit_i / T + G_i) with i.i.d. standard Gumbel G_i = -log(-log(U_i)) returns i with
+    probability softmax(logits / T)_i: the same exponential race as upstream vLLM's random_sample,
+    with no sort, cumsum or top-k candidate cap. Rows with T < eps take the plain argmax.
+
+    Logits are sharded along the vocabulary across the TP group. Every rank draws the noise for the
+    whole vocabulary ([batch, tp, shard]) from the RNG stream the ranks share and keeps its own
+    shard, so the noise is independent across all tokens (a per-shard draw would repeat the same
+    values in every shard) and identical on every rank; the distributed argmax then returns the
+    same token on all ranks. FP32 uniforms resolve probabilities down to about 2**-24, as in vLLM's
+    default FP32 noise.
+    """
+    logits = logits.to(torch.float32)
+    is_greedy = temperature < _SAMPLING_EPS
+    temp_safe = torch.where(is_greedy, torch.ones_like(temperature), temperature)
+    scaled = logits / temp_safe.unsqueeze(-1)
+
+    batch_size, shard_size = scaled.shape
+    world_size = 1
+    if process_group is not None:
+        import torch.distributed as dist
+
+        world_size = dist.get_world_size(process_group)
+    uniform = torch.rand(
+        (batch_size, world_size, shard_size), device=scaled.device, dtype=torch.float32
+    )
+    if world_size > 1:
+        if not isinstance(tp_rank, Tensor):
+            raise ValueError(
+                "full_vocab_gumbel with a TP group needs the rank as a tensor"
+            )
+        uniform = torch.index_select(
+            uniform, dim=1, index=tp_rank.to(dtype=torch.int64).reshape(1)
+        )
+    uniform = uniform.reshape(batch_size, shard_size)
+    tiny = torch.finfo(torch.float32).tiny
+    gumbel = -torch.log(-torch.log(uniform.clamp(min=tiny)))
+    scores = torch.where(is_greedy.unsqueeze(-1), scaled, scaled + gumbel)
+    return _argmax_sample(scores, process_group)
 
 
 def _argmax_sample(logits: Tensor, process_group: ProcessGroup | None = None) -> Tensor:

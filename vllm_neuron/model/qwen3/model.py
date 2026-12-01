@@ -980,8 +980,23 @@ class Qwen3ForCausalLM(nn.Module, SupportsEagle3):
             config.neuron_config is not None
             and config.neuron_config.debug_logits_dir is not None
         )
-        self._gather_logits = (
+        wants_logprobs = (
             config.neuron_config is not None and config.neuron_config.max_logprobs != 0
+        )
+        # With full_vocab_gumbel the sampler scores each sampled token on device and the model
+        # returns [rows, 2] (log-prob, rank) in place of the gathered logits (see
+        # NeuronModelRunner._device_sampled_logprobs), so the full logits never leave the device.
+        self._sampled_logprobs = (
+            wants_logprobs
+            and self.on_device_sampling_config is not None
+            and self.on_device_sampling_config.full_vocab_gumbel
+        )
+        if self._sampled_logprobs and debug_logits_enabled:
+            raise ValueError(
+                "debug_logits_dir needs the gathered logits; not supported with full_vocab_gumbel"
+            )
+        self._gather_logits = (
+            wants_logprobs and not self._sampled_logprobs
         ) or debug_logits_enabled
 
         # <-- MODEL-SPECIFIC: No tied embeddings — separate lm_head weight
@@ -1079,11 +1094,21 @@ class Qwen3ForCausalLM(nn.Module, SupportsEagle3):
                 return logits, aux_hidden_states_concat
             return logits
 
-        sampled_tokens = self.sampler(
-            logits, sampling_params, logit_mask=logit_mask, tp_rank=rank
-        )
-
         gathered_logits = None
+        if self._sampled_logprobs:
+            sampled_tokens, logprobs, ranks = self.sampler(
+                logits,
+                sampling_params,
+                logit_mask=logit_mask,
+                tp_rank=rank,
+                return_logprobs=True,
+            )
+            gathered_logits = torch.stack([logprobs, ranks.to(torch.float32)], dim=-1)
+        else:
+            sampled_tokens = self.sampler(
+                logits, sampling_params, logit_mask=logit_mask, tp_rank=rank
+            )
+
         if self._gather_logits:
             if self.tp_group is not None:
                 gathered_logits = self.tp_group.all_gather(logits, dim=1)

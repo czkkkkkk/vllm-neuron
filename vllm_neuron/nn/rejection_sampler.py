@@ -55,6 +55,32 @@ def resolve_synthetic_conditional_rates() -> list[float] | None:
     return unconditional_to_conditional_rates(list(rates))
 
 
+def emitted_token_sampling_rows(
+    num_draft_tokens: list[int], num_emitted: list[int]
+) -> list[int]:
+    """Sampling rows of the tokens each request emits in one spec-decode step (host side).
+
+    The target samples its rows as [drafts_0..., bonus_0, drafts_1..., bonus_1, ...]. The j-th token
+    a request emits is the target's sample at that request's j-th row: an accepted draft equals it,
+    and the boundary or bonus token is it. Per-row values computed with the samples (for example
+    log-probs) therefore map to the emitted tokens through these rows.
+
+    Example:
+        >>> emitted_token_sampling_rows([2, 0, 3], [3, 1, 1])
+        [0, 1, 2, 3, 4]
+    """
+    rows: list[int] = []
+    start = 0
+    for drafts, emitted in zip(num_draft_tokens, num_emitted):
+        if emitted > drafts + 1:
+            raise ValueError(
+                "A request cannot emit more than its drafts plus one token"
+            )
+        rows.extend(range(start, start + emitted))
+        start += drafts + 1
+    return rows
+
+
 @torch.no_grad()
 def rejection_sampler(
     spec_decode_metadata: SpecDecodeMetadata,

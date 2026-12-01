@@ -92,3 +92,99 @@ def test_capped_path_drops_tail_mass():
     assert torch.isin(tokens.long(), top).all()
     gumbel = sampling.sample(logits, temperature=1.0, full_vocab_gumbel=True)
     assert not torch.isin(gumbel.long(), top).all()
+
+
+def _reference_logprobs(logits, temperature, tokens):
+    """FP32 log_softmax(logits / T)[token] and vLLM's rank (tokens scored at least as high)."""
+    temp = torch.where(
+        temperature < sampling._SAMPLING_EPS, torch.ones_like(temperature), temperature
+    )
+    logprobs = torch.log_softmax(logits.float() / temp.unsqueeze(-1), dim=-1)
+    chosen = logprobs.gather(-1, tokens.long().unsqueeze(-1))
+    return chosen.squeeze(-1), (logprobs >= chosen).sum(-1)
+
+
+def test_gumbel_logprobs_match_log_softmax():
+    """return_logprobs gives the sampled token's full-vocabulary log-prob and rank, masked tokens included."""
+    torch.manual_seed(5)
+    logits = torch.randn(6, 300) * 3
+    logits[:, 250:] = float(
+        "-inf"
+    )  # e.g. padded vocabulary or a structured-output mask
+    temperature = torch.tensor([1.0, 0.7, 0.0, 1.3, 1.0, 2.0])
+    tokens, logprobs, ranks = sampling.sample(
+        logits, temperature=temperature, full_vocab_gumbel=True, return_logprobs=True
+    )
+    assert (
+        tokens.dtype == torch.int32
+        and logprobs.dtype == torch.float32
+        and ranks.dtype == torch.int32
+    )
+    assert (tokens < 250).all() and tokens[2] == logits[2].argmax()
+    expected, expected_ranks = _reference_logprobs(logits, temperature, tokens)
+    torch.testing.assert_close(logprobs, expected, rtol=0, atol=1e-5)
+    assert torch.equal(ranks.long(), expected_ranks)
+
+
+def test_gumbel_logprobs_need_gumbel():
+    with pytest.raises(ValueError, match="return_logprobs"):
+        sampling.sample(torch.randn(2, 8), return_logprobs=True)
+
+
+def test_gumbel_logprobs_sharded_match_single_rank(monkeypatch):
+    """Simulated TP4 (one thread per rank, shared all_gather): every rank gets the full-vocabulary log-prob
+    and rank, including a shard whose tokens are all masked."""
+    import threading
+
+    world_size = 4
+    torch.manual_seed(6)
+    logits = torch.randn(5, 256) * 2
+    logits[:, 192:] = float("-inf")  # rank 3 owns only masked tokens
+    temperature = torch.tensor([1.0, 0.5, 0.0, 1.0, 1.5])
+    tokens = sampling.sample(logits, temperature=temperature, full_vocab_gumbel=True)
+    expected, expected_ranks = _reference_logprobs(logits, temperature, tokens)
+
+    barrier = threading.Barrier(world_size)
+    slots = [None] * world_size
+    local = threading.local()
+
+    def gather(tensor, group):
+        slots[local.rank] = tensor
+        barrier.wait()
+        stacked = torch.stack(list(slots))
+        barrier.wait()  # every rank has read before the next gather overwrites the slots
+        return stacked
+
+    monkeypatch.setattr(sampling, "_gather_shards", gather)
+    shard = logits.shape[-1] // world_size
+    results = [None] * world_size
+
+    def run(rank):
+        local.rank = rank
+        scaled, _ = sampling._temperature_scaled(
+            logits[:, rank * shard : (rank + 1) * shard], temperature
+        )
+        results[rank] = sampling._sampled_token_logprobs(
+            scaled, tokens, object(), torch.tensor(rank, dtype=torch.int32)
+        )
+
+    threads = [threading.Thread(target=run, args=(rank,)) for rank in range(world_size)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    for logprobs, ranks in results:
+        torch.testing.assert_close(logprobs, expected, rtol=0, atol=1e-5)
+        assert torch.equal(ranks.long(), expected_ranks)
+
+
+def test_emitted_token_sampling_rows():
+    """Spec decode: the j-th emitted token of request b maps to sampling row (rows before b) + j."""
+    from vllm_neuron.nn.rejection_sampler import emitted_token_sampling_rows
+
+    # drafts [2, 0, 3]: rows [d0 d0 b0 | b1 | d2 d2 d2 b2]; request 0 accepts all (+bonus),
+    # request 1 emits its bonus, request 2 rejects its first draft (emits the boundary token).
+    assert emitted_token_sampling_rows([2, 0, 3], [3, 1, 1]) == [0, 1, 2, 3, 4]
+    assert emitted_token_sampling_rows([3, 3], [2, 4]) == [0, 1, 4, 5, 6, 7]
+    with pytest.raises(ValueError):
+        emitted_token_sampling_rows([1], [3])

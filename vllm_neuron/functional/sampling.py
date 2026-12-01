@@ -32,7 +32,8 @@ def sample(
     tp_rank: Tensor | None = None,
     capture_topk: bool = False,
     full_vocab_gumbel: bool = False,
-) -> Tensor:
+    return_logprobs: bool = False,
+) -> Tensor | tuple[Tensor, Tensor, Tensor]:
     """
     Sample tokens from logits with per-request parameters.
 
@@ -76,9 +77,15 @@ def sample(
             softmax(logits / temperature) over the whole vocabulary with the
             Gumbel-max trick and ignore top_k/top_p (callers must not request
             them). Rows with temperature < eps stay greedy. Default: False.
+        return_logprobs: With full_vocab_gumbel, also return each sampled
+            token's log-probability under softmax(logits / temperature) over the
+            whole vocabulary (vLLM's processed log-prob; greedy rows use
+            temperature 1) and its rank. Default: False.
 
     Returns:
-        Tensor of sampled token indices with shape [batch_size].
+        Tensor of sampled token indices with shape [batch_size]. With
+        return_logprobs, a tuple (tokens int32, logprobs float32, ranks int32),
+        each [batch_size].
 
     Example:
         >>> import torch
@@ -103,6 +110,11 @@ def sample(
     top_k = top_k.unsqueeze(-1)
     top_p = top_p.unsqueeze(-1)
 
+    if return_logprobs and (all_greedy or not full_vocab_gumbel):
+        raise ValueError(
+            "return_logprobs needs full_vocab_gumbel and stochastic sampling"
+        )
+
     # Fast path: all greedy (skip top-k filtering)
     if all_greedy:
         # Cast to int32 so that sampled token ids can be fed into embedding layer
@@ -110,7 +122,12 @@ def sample(
         return _argmax_sample(logits, tp_group).to(torch.int32)
 
     if full_vocab_gumbel:
-        return _gumbel_sample(logits, temperature, tp_group, tp_rank).to(torch.int32)
+        tokens = _gumbel_sample(logits, temperature, tp_group, tp_rank).to(torch.int32)
+        if not return_logprobs:
+            return tokens
+        scaled, _ = _temperature_scaled(logits, temperature)
+        logprobs, ranks = _sampled_token_logprobs(scaled, tokens, tp_group, tp_rank)
+        return tokens, logprobs, ranks
 
     # Derive dp_degree from all2all_group if provided
     if all2all_group is not None:
@@ -342,10 +359,7 @@ def _gumbel_sample(
     same token on all ranks. FP32 uniforms resolve probabilities down to about 2**-24, as in vLLM's
     default FP32 noise.
     """
-    logits = logits.to(torch.float32)
-    is_greedy = temperature < _SAMPLING_EPS
-    temp_safe = torch.where(is_greedy, torch.ones_like(temperature), temperature)
-    scaled = logits / temp_safe.unsqueeze(-1)
+    scaled, is_greedy = _temperature_scaled(logits, temperature)
 
     batch_size, shard_size = scaled.shape
     world_size = 1
@@ -369,6 +383,75 @@ def _gumbel_sample(
     gumbel = -torch.log(-torch.log(uniform.clamp(min=tiny)))
     scores = torch.where(is_greedy.unsqueeze(-1), scaled, scaled + gumbel)
     return _argmax_sample(scores, process_group)
+
+
+def _temperature_scaled(logits: Tensor, temperature: Tensor) -> tuple[Tensor, Tensor]:
+    """Return (FP32 logits / T, greedy-row mask). Greedy rows (T < eps) keep T = 1, as vLLM does."""
+    is_greedy = temperature < _SAMPLING_EPS
+    temp_safe = torch.where(is_greedy, torch.ones_like(temperature), temperature)
+    return logits.to(torch.float32) / temp_safe.unsqueeze(-1), is_greedy
+
+
+def _gather_shards(tensor: Tensor, process_group: ProcessGroup | None) -> Tensor:
+    """Stack every TP rank's ``tensor`` along a new leading dim in rank order ([1, ...] without TP)."""
+    world_size = 1
+    if process_group is not None:
+        import torch.distributed as dist
+
+        world_size = dist.get_world_size(process_group)
+    if world_size == 1:
+        return tensor.unsqueeze(0)
+    gathered = all_gather_tensor(tensor, 0, group=process_group)
+    return gathered.reshape(world_size, *tensor.shape)
+
+
+def _sampled_token_logprobs(
+    scaled: Tensor,
+    tokens: Tensor,
+    process_group: ProcessGroup | None,
+    tp_rank: Tensor | None,
+) -> tuple[Tensor, Tensor]:
+    """Log-probability and rank of each sampled token over the full, vocab-sharded distribution.
+
+    ``scaled`` is this rank's [batch, shard] FP32 logits / T (masked tokens -inf) and ``tokens`` the
+    global ids, identical on every rank. Each rank reduces its shard to (max, sum of exp, the token's
+    value if it owns it); one all_gather of these [batch, 3] statistics gives every rank
+    logprob = scaled[token] - logsumexp(scaled). The rank follows vLLM (number of tokens whose
+    log-prob is at least the sampled one's) and needs a second all_gather of per-shard counts.
+    The full logits never leave the device.
+    """
+    batch_size, shard_size = scaled.shape
+    local_max = scaled.amax(dim=-1)
+    finite = torch.isfinite(local_max)
+    # A shard whose tokens are all masked contributes exp-sum 0 and must not set the global max.
+    reference = torch.where(finite, local_max, torch.zeros_like(local_max))
+    local_sum = torch.exp(scaled - reference.unsqueeze(-1)).sum(dim=-1)
+    local_max = torch.where(
+        finite, local_max, torch.full_like(local_max, float("-inf"))
+    )
+
+    offset = 0
+    if process_group is not None and tp_rank is not None:
+        offset = tp_rank.to(torch.int64).reshape(()) * shard_size
+    local_index = tokens.to(torch.int64) - offset
+    owned = (local_index >= 0) & (local_index < shard_size)
+    value = torch.gather(
+        scaled, 1, local_index.clamp(0, shard_size - 1).unsqueeze(-1)
+    ).squeeze(-1)
+    value = torch.where(owned, value, torch.zeros_like(value))
+
+    stats = _gather_shards(
+        torch.stack([local_max, local_sum, value], dim=-1), process_group
+    )
+    global_max = stats[..., 0].amax(dim=0)
+    total = (stats[..., 1] * torch.exp(stats[..., 0] - global_max)).sum(dim=0)
+    chosen = stats[..., 2].sum(dim=0)
+    logprobs = chosen - global_max - torch.log(total)
+
+    # FP32 counts are exact up to 2**24 tokens per shard.
+    counts = (scaled >= chosen.unsqueeze(-1)).to(torch.float32).sum(dim=-1)
+    ranks = _gather_shards(counts, process_group).sum(dim=0)
+    return logprobs, ranks.to(torch.int32)
 
 
 def _argmax_sample(logits: Tensor, process_group: ProcessGroup | None = None) -> Tensor:

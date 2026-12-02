@@ -7,6 +7,7 @@ sharded tensors in a tensor-parallel setting.
 """
 
 import logging
+import math
 from typing import Optional
 
 import torch
@@ -23,9 +24,9 @@ from vllm_neuron.utils.neuron_utils import can_run_kernel
 
 cascaded_max_jit = nki.jit()(cascaded_max)
 
-# nc_find_index8 (used by cascaded_max) reads at most this many elements per
-# partition; see nki.isa.nc_find_index8.
-_MAX_FIND_INDEX_ELEMENTS = 16384
+# Maximum free elements per partition that nisa.nc_find_index8 accepts.
+# TODO: Import this limit from nkilib once it exports one.
+_NKI_MAX_STAGE_FREE_SIZE = 16384
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +113,11 @@ def argmax(
             return torch.argmax(tensor, dim=dim, keepdim=keepdim)
 
         _, local_index = _compute_local_max(tensor.to(torch.float32), dim)
+        # Read the index through a gather on the size-1 reduced dim. The gather
+        # is a no-op, but without it the compiler fails at batch size 2 or more
+        # with NCC_IDDT901: a DRAM-to-DRAM copy changes the kernel uint32 index
+        # to int64. The TP > 1 path below has the same gather, so it compiles.
+        local_index = torch.gather(local_index, dim, torch.zeros_like(local_index))
         if keepdim:
             return local_index
         return local_index.squeeze(dim)
@@ -180,9 +186,11 @@ def _can_use_nki_max(tensor: Tensor, dim: int) -> bool:
     - Tensor must be 2D or 3D with shape[0] == 1
     - Reduction dimension must have at least 128 elements
     - Partition dimension (shape[-2]) must be <= nl.tile_size.pmax * grid
-    - Each partition reduces at most _MAX_FIND_INDEX_ELEMENTS elements
+    - The stage free size of the kernel must be <= _NKI_MAX_STAGE_FREE_SIZE
+
+    The launch grid follows the process LNC degree, so the kernel runs at LNC=1.
     """
-    if not can_run_kernel(tensor):
+    if not can_run_kernel(tensor, is_lnc1_kernel=True):
         return False
 
     shape = tensor.shape
@@ -206,21 +214,49 @@ def _can_use_nki_max(tensor: Tensor, dim: int) -> bool:
     if shape[-2] > nl.tile_size.pmax * grid:
         return False
 
-    # Check the per-partition reduction width. The kernel folds the reduction
-    # dim into n_stages partition groups, using the partitions left free by each
-    # program's rows (cascaded_max's cascading constants), and nc_find_index8
-    # accepts at most _MAX_FIND_INDEX_ELEMENTS per partition. A wide vocab shard
-    # with many rows exceeds it (e.g. Qwen3's 151936 vocab at TP8 is 18992 per
-    # rank: 129-256 rows fail under LNC2), and the kernel then aborts at trace
-    # time instead of falling back. Use torch.max for those shapes.
-    rows_per_program = -(-shape[-2] // grid)
-    n_stages = min(
-        nl.tile_size.pmax // rows_per_program, shape[dim] // nl.tile_size.pmax
-    )
-    if -(-shape[dim] // n_stages) > _MAX_FIND_INDEX_ELEMENTS:
+    # Check the stage free size. The kernel folds the reduction dim into
+    # n_stages partition stages. A large BxS gives fewer stages, so each stage
+    # holds more elements. nc_find_index8 accepts a maximum of
+    # _NKI_MAX_STAGE_FREE_SIZE elements per partition. This copies the stage
+    # math of nkilib cascaded_max (CascadedMaxConfig).
+    if _nki_max_stage_free_size(shape[-2], shape[-1], grid) > _NKI_MAX_STAGE_FREE_SIZE:
         return False
 
     return True
+
+
+def _nki_max_stage_free_size(bxs: int, vocab_size: int, grid: int) -> int:
+    """Return the per-partition free size that cascaded_max uses for one stage.
+
+    This copies the stage math of nkilib ``CascadedMaxConfig.__init__``. That
+    constructor calls ``get_verified_program_sharding_info``, which works only
+    while a kernel is traced, so this host-side gate cannot construct it.
+
+    TODO: Call nkilib for this value once ``CascadedMaxConfig`` exposes the stage
+    math as a public static method (for example
+    ``stage_free_size(bxs, vocab_size, n_programs)``) that ``__init__`` also uses.
+    Then drop this copy.
+
+    Args:
+        bxs: Partition dimension of the input (rows).
+        vocab_size: Reduction dimension of the input.
+        grid: Launch grid (LNC degree).
+
+    Returns:
+        The number of reduction elements in one partition of one stage.
+
+    Example:
+        >>> _nki_max_stage_free_size(48, 75968, 2)
+        15194
+        >>> _nki_max_stage_free_size(64, 75968, 2)
+        18992
+    """
+    pmax = int(nl.tile_size.pmax)
+    num_programs = 1 if bxs == 1 else grid
+    per_program_bxs = math.ceil(bxs / num_programs)
+    max_n_stages = pmax // per_program_bxs
+    n_stages = max(1, min(max_n_stages, vocab_size // pmax))
+    return math.ceil(vocab_size / n_stages)
 
 
 def _apply_sharding_offset(

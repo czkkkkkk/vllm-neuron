@@ -90,7 +90,10 @@ class RecurrentLayerSpec:
     state_tp_replicated: bool = False
     # Align-mode APC can need one more state snapshot inside a prefill. The
     # scheduler reserves this many transient pages for it. The model declares
-    # the token alignment at which it can export the snapshot cheaply.
+    # the token alignment of its recurrent checkpoints: a state saved at a
+    # multiple of it equals the state of a cold prefill, for example the
+    # chunk of a chunked prefill kernel. The platform keeps each block, each
+    # prefix match unit and each prefill checkpoint on this grid.
     state_num_prefill_checkpoint_blocks: int = 0
     state_prefill_checkpoint_alignment: int | None = None
 
@@ -187,6 +190,13 @@ MambaStateViewLayout = tuple[
     tuple[int, torch.dtype, tuple[int, ...], tuple[int, ...], int],
     ...,
 ]
+
+
+# Recurrent metadata key of a speculative verify step. When it is True, a
+# hybrid model writes the state after each token of a verify row to the row's
+# write pages: column j holds the state after token j. Otherwise it writes
+# only the final state (and the prefill checkpoints).
+RECURRENT_STATE_CHECKPOINT_EACH_TOKEN = "recurrent_state_checkpoint_each_token"
 
 
 @dataclass(frozen=True)
@@ -325,6 +335,93 @@ def _apply_output_checkpoint_mask(
     return write_page_ids, write_valid_mask
 
 
+def aligned_speculative_write_page_ids(
+    block_table: torch.Tensor,
+    num_computed_tokens: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    *,
+    block_size: int,
+    num_checkpoints: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select the checkpoint pages of an aligned speculative verify step.
+
+    A verify row computes ``1 + num_draft_tokens`` tokens from position ``c``
+    (its computed count) and stores checkpoint ``i``, the state after position
+    ``c + i``. The scheduler keeps ``1 + K`` writable pages from the column of
+    the row's last scheduled token, ``(c + d) // block_size``. Checkpoint
+    ``i`` uses page ``i`` of that window, as upstream vLLM does.
+
+    With ``block_size > K``, at most one checkpoint ends a block: the first
+    block boundary after ``c``. The runner rejects a smaller aligned block.
+    The prefix cache stores the state of a block at its end, so that checkpoint is
+    written into the page of the block it ends instead. If the drafts are
+    accepted past the boundary, the block already holds its state when the
+    scheduler caches it. If they are rejected, the block is not cached and a
+    later step writes it again. When that block is the window's first page,
+    the other checkpoints move one page right.
+
+    The function uses only tensor operations, so a compiled graph can call it
+    with device counts. It does not raise for out-of-range columns; such a
+    checkpoint is invalid and uses the null page.
+
+    Args:
+        block_table: ``[rows, blocks]`` physical page IDs; zero is the null
+            page.
+        num_computed_tokens: ``[rows]`` tokens computed before the step.
+        num_draft_tokens: ``[rows]`` real draft tokens of the step.
+        block_size: Tokens per recurrent page. It must be larger than ``K``.
+        num_checkpoints: Checkpoints per row, ``1 + K``.
+
+    Returns:
+        ``[rows, num_checkpoints]`` int32 page IDs and the matching validity
+        mask. A checkpoint after the row's last draft is invalid.
+
+    Example:
+        >>> pages, valid = aligned_speculative_write_page_ids(
+        ...     torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.int32),
+        ...     torch.tensor([13]),
+        ...     torch.tensor([3]),
+        ...     block_size=8,
+        ...     num_checkpoints=4,
+        ... )
+        >>> pages.tolist()  # The state after 16 tokens goes to block 1.
+        [[3, 4, 2, 6]]
+    """
+    num_columns = block_table.shape[1]
+    page_ids = block_table.to(torch.int32)
+    computed = num_computed_tokens.reshape(-1, 1).to(torch.int64)
+    drafts = num_draft_tokens.reshape(-1, 1).to(torch.int64)
+    checkpoint = torch.arange(
+        num_checkpoints, dtype=torch.int64, device=block_table.device
+    ).reshape(1, -1)
+    window_column = torch.div(computed + drafts, block_size, rounding_mode="floor")
+    # The first boundary after c ends the block that holds position c.
+    boundary_column = torch.div(computed, block_size, rounding_mode="floor")
+    boundary_checkpoint = (boundary_column + 1) * block_size - computed - 1
+    boundary_page = torch.gather(
+        page_ids, 1, boundary_column.clamp(min=0, max=num_columns - 1)
+    )
+    use_boundary_page = (
+        (boundary_checkpoint <= drafts)
+        & (boundary_column < num_columns)
+        & (boundary_page > 0)
+    )
+    # This is correct only because block_size > K, so a verify window crosses
+    # at most one block end. The shift happens only when the last scheduled
+    # token is the block's last token: the window column is then the boundary
+    # block, so the other checkpoints move one column right, off its page.
+    shift = (use_boundary_page & (boundary_column == window_column)).to(torch.int64)
+    columns = torch.where(
+        use_boundary_page & (checkpoint == boundary_checkpoint),
+        boundary_column,
+        window_column + checkpoint + shift,
+    )
+    in_range = columns < num_columns
+    pages = torch.gather(page_ids, 1, columns.clamp(min=0, max=num_columns - 1))
+    valid = in_range & (pages > 0) & (checkpoint <= drafts)
+    return torch.where(valid, pages, torch.zeros_like(pages)), valid
+
+
 def resolve_aligned_mamba_state_transition(
     block_table: torch.Tensor,
     *,
@@ -337,8 +434,13 @@ def resolve_aligned_mamba_state_transition(
     output_checkpoint_valid: torch.Tensor | None = None,
     prefill_checkpoint_columns: torch.Tensor | None = None,
     prefill_checkpoint_offsets: torch.Tensor | None = None,
+    num_draft_tokens: torch.Tensor | None = None,
 ) -> MambaStateTransition:
     """Resolve a position-aligned recurrent-state transition on the host.
+
+    A speculative verify step passes ``num_draft_tokens``. Its checkpoints use
+    the pages of :func:`aligned_speculative_write_page_ids`. Its read page is
+    the positional one here; the verify graph reads the accepted page instead.
 
     Args:
         block_table: Physical page IDs with shape ``[requests, blocks]``.
@@ -354,6 +456,8 @@ def resolve_aligned_mamba_state_transition(
             columns.
         prefill_checkpoint_offsets: Token offset for each internal prefill
             checkpoint.
+        num_draft_tokens: Real draft tokens of each row of a speculative
+            verify step, or ``None`` for prefill and plain decode.
 
     Returns:
         The resolved aligned recurrent-state transition.
@@ -371,11 +475,6 @@ def resolve_aligned_mamba_state_transition(
     """
     _validate_recurrent_block_table(block_table)
     _validate_num_speculative_blocks(num_speculative_blocks)
-    if num_speculative_blocks:
-        raise NotImplementedError(
-            "Aligned recurrent state does not support speculative decoding. "
-            "Set num_speculative_blocks to zero."
-        )
     if block_table.shape[1] == 0:
         raise ValueError(
             "The aligned recurrent block table has no columns. "
@@ -413,7 +512,18 @@ def resolve_aligned_mamba_state_transition(
                 "A prefill checkpoint column is below minus one. "
                 "Use minus one or a nonnegative column."
             )
-    if num_output_checkpoints != checkpoint_columns.shape[1] + 1:
+    if num_draft_tokens is not None:
+        if checkpoint_columns.shape[1]:
+            raise ValueError(
+                "A speculative verify step has prefill checkpoints. Pass "
+                "prefill checkpoints for prefill steps only."
+            )
+        if not 1 <= num_output_checkpoints <= 1 + num_speculative_blocks:
+            raise ValueError(
+                f"The speculative verify step has {num_output_checkpoints} "
+                f"checkpoints. Use 1 to {1 + num_speculative_blocks} checkpoints."
+            )
+    elif num_output_checkpoints != checkpoint_columns.shape[1] + 1:
         raise ValueError(
             "The aligned recurrent output count is invalid. Include each "
             "prefill checkpoint and one running checkpoint."
@@ -535,23 +645,35 @@ def resolve_aligned_mamba_state_transition(
         torch.zeros_like(read_page_ids),
     )
 
-    output_column_valid = output_columns >= 0
-    safe_output_columns = output_columns.clamp(min=0)
-    write_page_ids = torch.gather(
-        safe_page_ids,
-        1,
-        safe_output_columns,
-    )
-    write_valid_mask = output_column_valid & torch.gather(
-        page_valid,
-        1,
-        safe_output_columns,
-    )
-    write_page_ids = torch.where(
-        write_valid_mask,
-        write_page_ids,
-        torch.zeros_like(write_page_ids),
-    )
+    if num_draft_tokens is None:
+        output_column_valid = output_columns >= 0
+        safe_output_columns = output_columns.clamp(min=0)
+        write_page_ids = torch.gather(
+            safe_page_ids,
+            1,
+            safe_output_columns,
+        )
+        write_valid_mask = output_column_valid & torch.gather(
+            page_valid,
+            1,
+            safe_output_columns,
+        )
+        write_page_ids = torch.where(
+            write_valid_mask,
+            write_page_ids,
+            torch.zeros_like(write_page_ids),
+        )
+    else:
+        # A verify step stores one checkpoint per token. An inactive row gets
+        # minus one drafts, so it stores none.
+        drafts = _request_counts(num_draft_tokens, "num_draft_tokens")
+        write_page_ids, write_valid_mask = aligned_speculative_write_page_ids(
+            block_table,
+            computed,
+            torch.where(active, drafts, torch.full_like(drafts, -1)),
+            block_size=block_size,
+            num_checkpoints=num_output_checkpoints,
+        )
 
     # A request with no computed tokens has no state to read, even when the
     # caller's cold mask says otherwise.
@@ -785,6 +907,34 @@ def carve_mamba_state_views(
     return views
 
 
+def mamba_state_carrier_dtype(dtypes: Sequence[torch.dtype]) -> torch.dtype:
+    """Return the carrier dtype of the states of one recurrent page.
+
+    ``prepare_mamba_state_cache`` gives the model one carrier base for each
+    allocation. The carrier has the first state dtype with the smallest
+    element. Layers that share one allocation must get the same carrier, so
+    the runner compares this dtype across the layers of a shared buffer.
+
+    Args:
+        dtypes: The state dtypes of one recurrent layer, in page order.
+
+    Returns:
+        The first dtype with the smallest element size.
+
+    Raises:
+        ValueError: If ``dtypes`` is empty.
+
+    Example:
+        >>> mamba_state_carrier_dtype((torch.float32, torch.bfloat16, torch.float16))
+        torch.bfloat16
+    """
+    if not dtypes:
+        raise ValueError(
+            "The recurrent state has no dtypes. Define one dtype for each state."
+        )
+    return min(dtypes, key=lambda dtype: torch.empty((), dtype=dtype).element_size())
+
+
 def prepare_mamba_state_cache(
     state_views: Sequence[torch.Tensor],
 ) -> tuple[list[torch.Tensor], MambaStateViewLayout]:
@@ -949,6 +1099,9 @@ def mamba_state_page_ids(
 # already does ``np.where(oob_mask, NULL_BLOCK_ID, slot_mapping)``.
 _NULL_BLOCK_ID = 0
 
+# The largest int32 value. A uint32 slot above it is a pad slot (-1).
+_INT32_MAX = 2**31 - 1
+
 
 def paged_slot_indices(
     slot_mapping: torch.Tensor,
@@ -1003,6 +1156,37 @@ def paged_slot_indices(
     return safe_slots // block_size, safe_slots % block_size
 
 
+def build_per_head_block_table(
+    block_table_2d: torch.Tensor, kv_heads: int
+) -> torch.Tensor:
+    """Build a per-head 3D block table from a 2D base table.
+
+    The kernel folds the 4D KV cache into a ``[num_blocks * kv_heads]`` pool.
+    Each ``(batch, head)`` entry is the global pool index ``base * kv_heads + h``.
+    Preserve ``-1`` (inactive) entries unchanged.
+
+    Expects a 2D ``[B, num_blocks]`` table with ``-1`` as the inactive sentinel.
+    Returns a ``[B, kv_heads, num_blocks]`` table.
+
+    Example:
+        >>> import torch
+        >>> t = torch.tensor([[0, 1, -1]])
+        >>> build_per_head_block_table(t, kv_heads=2)
+        tensor([[[ 0,  2, -1],
+                 [ 1,  3, -1]]])
+    """
+    assert block_table_2d.dim() == 2, (
+        f"build_per_head_block_table expects a 2D [B, num_blocks] table, got "
+        f"{block_table_2d.dim()}D {tuple(block_table_2d.shape)}"
+    )
+    base_3d = block_table_2d.unsqueeze(1)  # [B, 1, num_blocks]
+    kv_h = torch.arange(
+        kv_heads, dtype=block_table_2d.dtype, device=block_table_2d.device
+    ).view(1, kv_heads, 1)
+    shifted = base_3d * kv_heads + kv_h  # [B, kv_heads, num_blocks]
+    return torch.where(base_3d == -1, base_3d, shifted).contiguous()
+
+
 def build_per_head_slot_mapping(
     slot_mapping: torch.Tensor,
     block_size: int,
@@ -1023,16 +1207,33 @@ def build_per_head_slot_mapping(
     the kernel folds the 4D cache to ``num_blocks * kv_heads`` blocks, so the global
     block of ``(base_block, h)`` is ``base_block * kv_heads + h``. A slot is then
     ``global_block * block_size + position_in_block``. This function and
-    ``build_per_head_block_table`` (in ``qwen3_vl.utils.decode_kv``) must agree.
+    ``build_per_head_block_table`` (above) must agree.
+
+    The result is uint32, because the kernel reads ``kv_cache_update_idx`` as
+    uint32. A pad slot (-1) stays out of range on each head after the cast, and
+    the kernel skips an out-of-range slot. The head fold gives each head a
+    different value, so the consumer must test the range and not one sentinel
+    value.
+
+    The input may be uint32, the form the models pass to the kernel, so a pad
+    slot (-1) arrives as 0xFFFFFFFF. The head fold needs the signed value, so a
+    pad slot stays negative on every head. Widen the uint32 value to int64, and
+    set each value above the int32 maximum to -1. Only a pad slot is that
+    large, because a KV pool has fewer than 2**31 slots. Do not use a uint32 to
+    int32 bitcast (``view(torch.int32)``): torch_xla cannot lower it, and the
+    decode graph then fails to compile. The int32 maximum is also the largest
+    integer constant that the Neuron compiler accepts here.
 
     Args:
-        slot_mapping: ``[B * S_tkg]`` flat slots, ``base_block * block_size + pos``.
+        slot_mapping: ``[B * S_tkg]`` or ``[B, S_tkg]`` slots,
+            ``base_block * block_size + pos``. Signed or uint32.
         block_size: Tokens in one cache block.
         kv_heads: KV heads of this rank.
         batch_size: Requests of this decode step.
 
     Returns:
-        ``[B, kv_heads, S_tkg]`` slots, or ``[B, S_tkg]`` when ``kv_heads == 1``.
+        ``[B, kv_heads, S_tkg]`` uint32 slots, or ``[B, S_tkg]`` when
+        ``kv_heads == 1``.
 
     Example:
         >>> import torch
@@ -1040,10 +1241,17 @@ def build_per_head_slot_mapping(
         >>> slots = torch.tensor([2 * 4 + 3])
         >>> build_per_head_slot_mapping(slots, block_size=4, kv_heads=2, batch_size=1)
         tensor([[[19],
-                 [23]]])
+                 [23]]], dtype=torch.uint32)
     """
+    if slot_mapping.dtype == torch.uint32:
+        wide = slot_mapping.to(torch.int64)
+        slot_mapping = torch.where(
+            wide > _INT32_MAX, torch.full_like(wide, -1), wide
+        ).to(torch.int32)
+    slot_mapping = slot_mapping.reshape(-1)
+
     if kv_heads == 1:
-        return slot_mapping.view(batch_size, -1)
+        return slot_mapping.view(batch_size, -1).to(torch.uint32)
 
     base_block = torch.div(slot_mapping, block_size, rounding_mode="floor")
     position = slot_mapping - base_block * block_size
@@ -1055,4 +1263,83 @@ def build_per_head_slot_mapping(
     global_block = base_block.unsqueeze(1) * kv_heads + kv_h
     global_slot = global_block * block_size + position.unsqueeze(1)
     # [B*S, kv_heads] -> [B, kv_heads, S_tkg]
-    return global_slot.view(batch_size, -1, kv_heads).transpose(1, 2).contiguous()
+    return (
+        global_slot.view(batch_size, -1, kv_heads)
+        .transpose(1, 2)
+        .contiguous()
+        .to(torch.uint32)
+    )
+
+
+def scatter_new_kv(
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    K_new: torch.Tensor,
+    V_new: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    block_size: int,
+    nkh: int,
+    head_dim: int,
+) -> None:
+    """Scatter new K/V tokens into the paged KV cache.
+
+    The fused decode kernel returns ``K_new [d_head, B, kv_heads, S]``
+    and ``V_new [B, kv_heads, S, d_head]``. When kv_heads == 1, the kernel
+    drops K's head axis to 3D. Callers must re-insert the singleton head axis
+    before calling here. This function always receives the 4D layout.
+
+    The function reorders both tensors to head-major ``[kv_heads, B*S, d_head]``.
+    ``slot_mapping`` is ``[B*S]`` in (batch, token) order. Row ``i`` of the
+    reordered K/V is head ``i // (B*S)`` and token ``i % (B*S)``. The function
+    writes that row to ``cache[block_of(token), head, pos_of(token)]``.
+
+    Example:
+        >>> import torch
+        >>> # 1 block of size 4, 1 kv-head, d_head=2, B*S=2 new tokens
+        >>> k_cache = torch.zeros(1, 1, 4, 2)
+        >>> v_cache = torch.zeros(1, 1, 4, 2)
+        >>> K_new = torch.ones(2, 1, 1, 2)   # [d_head, B, kv, S]
+        >>> V_new = torch.ones(1, 1, 2, 2)   # [B, kv, S, d_head]
+        >>> slots = torch.tensor([0, 1])
+        >>> scatter_new_kv(k_cache, v_cache, K_new, V_new, slots, 4, 1, 2)
+    """
+    assert K_new.dim() == 4 and V_new.dim() == 4, (
+        f"scatter_new_kv expects 4D per-head K_new/V_new from the GQA kernel; "
+        f"got K_new.dim()={K_new.dim()}, V_new.dim()={V_new.dim()}"
+    )
+    block_indices, position_indices = paged_slot_indices(
+        slot_mapping, block_size, k_cache.shape[0]
+    )
+
+    # num_tokens = B*S from the kernel tensors (K_new: [d_head, B, kv, S]). The
+    # downstream index_put_ enumeration assumes one slot per (batch, token), so
+    # slot_mapping must be exactly the B*S decode write set; the assert enforces
+    # that LENGTH contract. Padded *values* inside that length are safe —
+    # paged_slot_indices redirects them to the null block — but a padded decode
+    # batch that changes the length would still need the scatter reworked.
+    _, B, _, S = K_new.shape
+    num_tokens = B * S
+    assert slot_mapping.shape[0] == num_tokens, (
+        f"slot_mapping length ({slot_mapping.shape[0]}) must equal B*S ({num_tokens}) "
+        f"from K_new {tuple(K_new.shape)}"
+    )
+
+    k_new = K_new.permute(2, 1, 3, 0).reshape(nkh, num_tokens, head_dim)
+    v_new = V_new.permute(1, 0, 2, 3).reshape(nkh, num_tokens, head_dim)
+    k_new_flat = k_new.reshape(-1, head_dim)
+    v_new_flat = v_new.reshape(-1, head_dim)
+
+    head_indices_for_put = torch.arange(
+        nkh, dtype=torch.long, device=slot_mapping.device
+    ).repeat_interleave(num_tokens)
+    block_indices_for_put = block_indices.repeat(nkh)
+    position_indices_for_put = position_indices.repeat(nkh)
+
+    k_cache.index_put_(
+        (block_indices_for_put, head_indices_for_put, position_indices_for_put),
+        k_new_flat.to(k_cache.dtype),
+    )
+    v_cache.index_put_(
+        (block_indices_for_put, head_indices_for_put, position_indices_for_put),
+        v_new_flat.to(v_cache.dtype),
+    )

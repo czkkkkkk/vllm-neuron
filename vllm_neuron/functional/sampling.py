@@ -353,15 +353,16 @@ def _top_k_filter(
 def _top_p_filter(probs: Tensor, p: Tensor) -> Tensor:
     """Apply nucleus (top-p) filtering with per-row p values to sorted probs.
 
-    A row removes each token whose mass, the token included, is above p. vLLM
-    removes a token only when the mass before it reaches p, so vLLM keeps one more
-    token. The first token always stays. A row with p >= 1 keeps all tokens, so
-    float32 rounding of the mass cannot remove a token at top_p 1.
+    A row removes a token once the mass of the tokens before it, the token
+    excluded, reaches p. This is vLLM's rule (``apply_top_k_top_p``: ascending
+    cumulative mass <= 1 - p), so the token that crosses p stays. The first token
+    always stays. A row with p >= 1 keeps all tokens, so float32 rounding of the
+    mass cannot remove a token at top_p 1.
 
     Examples:
         >>> probs = torch.tensor([[0.4, 0.3, 0.2, 0.1]])
         >>> _top_p_filter(probs, torch.tensor([[0.8]]))
-        tensor([[0.5714, 0.4286, 0.0000, 0.0000]])
+        tensor([[0.4444, 0.3333, 0.2222, 0.0000]])
     """
     # probs are already sorted from _top_k_filter
     sorted_probs = probs
@@ -371,7 +372,9 @@ def _top_p_filter(probs: Tensor, p: Tensor) -> Tensor:
     triu = torch.triu(probs.new_ones((vocab_size, vocab_size)))
     cumsum_sorted = sorted_probs @ triu
 
-    sorted_mask = (cumsum_sorted > p) & (p < 1.0)
+    # Mask on the mass before each token. The inclusive mass removed the token that
+    # crosses p, so a 0.5/0.5 pair at top_p 0.6 kept only its first token.
+    sorted_mask = ((cumsum_sorted - sorted_probs) >= p) & (p < 1.0)
     sorted_mask[..., 0] = False  # Always keep at least one token
     sorted_probs = sorted_probs.masked_fill(sorted_mask, 0.0)
 

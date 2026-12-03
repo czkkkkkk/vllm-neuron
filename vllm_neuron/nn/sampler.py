@@ -40,6 +40,7 @@ class Sampler(torch.nn.Module):
         self.max_top_k = sampling_config.max_top_k
         self.deterministic = sampling_config.deterministic
         self.capture_topk = sampling_config.capture_topk
+        self.full_vocab_gumbel = sampling_config.full_vocab_gumbel
         self.process_group = process_group
 
         from vllm_neuron.parallel.neuron_parallel_state import (
@@ -68,7 +69,8 @@ class Sampler(torch.nn.Module):
         token_bitmask: torch.Tensor | None = None,
         draw: torch.Tensor | None = None,
         chunked_local_topk: bool = False,
-    ) -> torch.Tensor:
+        return_logprobs: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Sample from logits with per-request sampling parameters.
 
         Uses batch-sharded top-k when the logits are a vocab shard, the DP groups
@@ -91,9 +93,12 @@ class Sampler(torch.nn.Module):
             chunked_local_topk: Run the top-k and the argmax of full-vocab rows in
                 vocab chunks (see ``sample``). Needs a sampler without a
                 ``process_group``.
+            return_logprobs: With full_vocab_gumbel, also return each sampled
+                token's log-probability and rank, computed on device.
 
         Returns:
-            Token indices of shape [batch_size].
+            Token indices of shape [batch_size], or (tokens, logprobs, ranks)
+            with return_logprobs.
 
         Example:
             >>> from vllm_neuron.nn.sampler import Sampler
@@ -173,6 +178,8 @@ class Sampler(torch.nn.Module):
                 chunked_local_topk=chunked_local_topk,
                 draw=draw,
                 all2all_rank=self._all2all_rank(),
+                full_vocab_gumbel=self.full_vocab_gumbel,
+                return_logprobs=return_logprobs,
             )
 
         top_k = sampling_params[:, 0].to(torch.int32)
@@ -195,6 +202,8 @@ class Sampler(torch.nn.Module):
             chunked_local_topk=chunked_local_topk,
             draw=draw,
             all2all_rank=self._all2all_rank(),
+            full_vocab_gumbel=self.full_vocab_gumbel,
+            return_logprobs=return_logprobs,
         )
 
     def _all2all_rank(self) -> torch.Tensor | None:

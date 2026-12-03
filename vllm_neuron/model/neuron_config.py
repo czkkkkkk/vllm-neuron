@@ -44,6 +44,14 @@ class OnDeviceSamplingConfig:
         else:
             self.capture_topk = bool(capture_topk_val)
 
+        # Exact full-vocabulary sampling (Gumbel-max) instead of the max_top_k candidate path.
+        # Only for requests without top-k/top-p filtering; callers must reject those.
+        gumbel_val = kwargs.pop("full_vocab_gumbel", False)
+        if isinstance(gumbel_val, str):
+            self.full_vocab_gumbel = gumbel_val.lower() in ("true", "1", "yes")
+        else:
+            self.full_vocab_gumbel = bool(gumbel_val)
+
 
 @dataclass
 class TensorCaptureConfig:

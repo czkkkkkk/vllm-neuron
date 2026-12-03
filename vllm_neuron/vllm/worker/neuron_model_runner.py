@@ -49,6 +49,7 @@ from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
     DraftTokenIds,
+    LogprobsTensors,
     ModelRunnerOutput,
     SamplerOutput,
     make_empty_encoder_model_runner_output,
@@ -932,6 +933,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             self.neuron_config.on_device_sampling_config is not None
         )
         self._on_device_logits: torch.Tensor | None = None
+        # With full_vocab_gumbel the model scores each sampled token on device and
+        # _on_device_logits holds [rows, 2] (log-prob, rank) instead of the gathered
+        # logits. Mirrors Qwen3ForCausalLM._sampled_logprobs.
+        self._device_sampled_logprobs: bool = (
+            self.on_device_sampling
+            and self.neuron_config.on_device_sampling_config.full_vocab_gumbel
+            and self.neuron_config.max_logprobs != 0
+        )
         self._debug_logits_dir: str | None = self.neuron_config.debug_logits_dir
         self._debug_logits_step_counter: int = 0
         self._tensor_replacer = None
@@ -10440,7 +10449,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 output_token_ids = [[x] for x in model_output_tensor.tolist()]
                 # Use gathered logits to compute logprobs via vLLM Sampler
                 logprobs = None
-                if (
+                if self._device_sampled_logprobs:
+                    logprobs = self._device_sampled_token_logprobs(
+                        model_output_tensor.reshape(-1), sampling_metadata
+                    )
+                elif (
                     self._on_device_logits is not None
                     and (sampling_metadata.max_num_logprobs or 0) > 0
                 ):
@@ -10464,7 +10477,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     model_output_tensor,
                     self.input_batch.vocab_size,
                 )
-                sampler_output = SamplerOutput(output_token_ids, None)
+                logprobs = None
+                if self._device_sampled_logprobs:
+                    logprobs = self._spec_decode_sampled_token_logprobs(
+                        output_token_ids, spec_decode_metadata, sampling_metadata
+                    )
+                sampler_output = SamplerOutput(output_token_ids, logprobs)
                 return sampler_output
 
             # CPU rejection sampling
@@ -10499,6 +10517,68 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             sampler_output.sampled_token_ids = output_token_ids
 
         return sampler_output
+
+    def _device_sampled_token_logprobs(
+        self,
+        token_ids: torch.Tensor,
+        sampling_metadata,
+        rows: list[int] | None = None,
+        cu_num_generated_tokens: list[int] | None = None,
+    ) -> LogprobsTensors | None:
+        """Wrap the on-device (log-prob, rank) of each emitted token (full_vocab_gumbel).
+
+        Only the sampled token is scored, as with vLLM ``logprobs=0``; larger requests fail.
+        ``rows`` selects the sampling rows of ``token_ids`` (spec decode); by default the first
+        ``len(token_ids)`` rows.
+        """
+        if sampling_metadata.max_num_logprobs is None:
+            return None
+        if sampling_metadata.max_num_logprobs > 0:
+            raise ValueError(
+                "full_vocab_gumbel returns only the sampled token's log-prob; "
+                "request logprobs=0"
+            )
+        if self.sampler.logprobs_mode != "processed_logprobs":
+            raise ValueError(
+                "full_vocab_gumbel scores tokens after temperature; "
+                "set logprobs_mode=processed_logprobs"
+            )
+        scores = self._on_device_logits
+        if scores is None or scores.ndim != 2 or scores.shape[-1] != 2:
+            raise RuntimeError(
+                "This model does not return sampled-token log-probs for full_vocab_gumbel"
+            )
+        scores = scores.to("cpu")
+        scores = scores[rows] if rows is not None else scores[: token_ids.numel()]
+        return LogprobsTensors(
+            logprob_token_ids=token_ids.to(torch.int32).reshape(-1, 1),
+            logprobs=scores[:, :1].to(torch.float32),
+            selected_token_ranks=scores[:, 1].to(torch.int64),
+            cu_num_generated_tokens=cu_num_generated_tokens,
+        )
+
+    def _spec_decode_sampled_token_logprobs(
+        self,
+        output_token_ids: list[list[int]],
+        spec_decode_metadata: SpecDecodeMetadata,
+        sampling_metadata,
+    ) -> LogprobsTensors | None:
+        """On-device log-probs of the tokens each request emitted in a spec-decode step."""
+        from vllm_neuron.nn.rejection_sampler import emitted_token_sampling_rows
+
+        num_draft_tokens = list(spec_decode_metadata.num_draft_tokens)
+        emitted = output_token_ids[: len(num_draft_tokens)]
+        num_emitted = [len(tokens) for tokens in emitted]
+        rows = emitted_token_sampling_rows(num_draft_tokens, num_emitted)
+        cu_num_generated_tokens = [0]
+        for count in num_emitted:
+            cu_num_generated_tokens.append(cu_num_generated_tokens[-1] + count)
+        token_ids = torch.tensor(
+            [token for tokens in emitted for token in tokens], dtype=torch.int32
+        )
+        return self._device_sampled_token_logprobs(
+            token_ids, sampling_metadata, rows, cu_num_generated_tokens
+        )
 
     def _parse_rejection_sampling_output(
         self,

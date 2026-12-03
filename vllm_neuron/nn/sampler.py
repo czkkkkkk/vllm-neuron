@@ -38,6 +38,7 @@ class Sampler(torch.nn.Module):
         self.max_top_k = sampling_config.max_top_k
         self.deterministic = sampling_config.deterministic
         self.capture_topk = sampling_config.capture_topk
+        self.full_vocab_gumbel = sampling_config.full_vocab_gumbel
         self.process_group = process_group
 
         from vllm_neuron.parallel.neuron_parallel_state import (
@@ -59,7 +60,8 @@ class Sampler(torch.nn.Module):
         sampling_params: torch.Tensor | None = None,
         logit_mask: torch.Tensor | None = None,
         tp_rank: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        return_logprobs: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Sample from logits with per-request sampling parameters.
 
         Automatically uses batch-sharded topk when DP groups are initialized
@@ -74,9 +76,12 @@ class Sampler(torch.nn.Module):
             tp_rank: TP rank for sharding full-vocab logit_mask to local vocab shard.
                 Must be a tensor to avoid rank becoming a traced constant in
                 the compiled path.
+            return_logprobs: With full_vocab_gumbel, also return each sampled
+                token's log-probability and rank, computed on device.
 
         Returns:
-            Token indices of shape [batch_size].
+            Token indices of shape [batch_size], or (tokens, logprobs, ranks)
+            with return_logprobs.
 
         Example:
             >>> from vllm_neuron.nn.sampler import Sampler
@@ -145,6 +150,8 @@ class Sampler(torch.nn.Module):
                 gather_group=self.gather_group,
                 tp_rank=tp_rank,
                 capture_topk=self.capture_topk,
+                full_vocab_gumbel=self.full_vocab_gumbel,
+                return_logprobs=return_logprobs,
             )
 
         top_k = sampling_params[:, 0].to(torch.int32)
@@ -164,4 +171,6 @@ class Sampler(torch.nn.Module):
             gather_group=self.gather_group,
             tp_rank=tp_rank,
             capture_topk=self.capture_topk,
+            full_vocab_gumbel=self.full_vocab_gumbel,
+            return_logprobs=return_logprobs,
         )

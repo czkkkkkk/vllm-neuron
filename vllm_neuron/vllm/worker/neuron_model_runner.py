@@ -936,7 +936,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # With full_vocab_gumbel the model scores each sampled token on device and
         # _on_device_logits holds [rows, 2] (log-prob, rank) instead of the gathered
         # logits. Mirrors Qwen3ForCausalLM._sampled_logprobs.
-        self._device_sampled_logprobs: bool = (
+        self.neuron_config.return_sampled_token_scores = (
             self.on_device_sampling
             and self.neuron_config.on_device_sampling_config.full_vocab_gumbel
             and self.neuron_config.max_logprobs != 0
@@ -10449,7 +10449,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 output_token_ids = [[x] for x in model_output_tensor.tolist()]
                 # Use gathered logits to compute logprobs via vLLM Sampler
                 logprobs = None
-                if self._device_sampled_logprobs:
+                if self.neuron_config.return_sampled_token_scores:
                     logprobs = self._device_sampled_token_logprobs(
                         model_output_tensor.reshape(-1), sampling_metadata
                     )
@@ -10478,7 +10478,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     self.input_batch.vocab_size,
                 )
                 logprobs = None
-                if self._device_sampled_logprobs:
+                if self.neuron_config.return_sampled_token_scores:
                     logprobs = self._spec_decode_sampled_token_logprobs(
                         output_token_ids, spec_decode_metadata, sampling_metadata
                     )

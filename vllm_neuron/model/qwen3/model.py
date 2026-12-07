@@ -983,13 +983,9 @@ class Qwen3ForCausalLM(SplitSamplingMixin, nn.Module, SupportsEagle3):
         wants_logprobs = (
             config.neuron_config is not None and config.neuron_config.max_logprobs != 0
         )
-        # With full_vocab_gumbel the sampler scores each sampled token on device and the model
-        # returns [rows, 2] (log-prob, rank) in place of the gathered logits (see
-        # NeuronModelRunner._device_sampled_logprobs), so the full logits never leave the device.
         self._sampled_logprobs = (
-            wants_logprobs
-            and self.on_device_sampling_config is not None
-            and self.on_device_sampling_config.full_vocab_gumbel
+            config.neuron_config is not None
+            and config.neuron_config.return_sampled_token_scores
         )
         if self._sampled_logprobs and debug_logits_enabled:
             raise ValueError(

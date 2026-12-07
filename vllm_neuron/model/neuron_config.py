@@ -148,6 +148,9 @@ class NeuronConfig:
     )
     # TODO: Remove max_logprobs from NeuronConfig; use vllm_config directly in the model instead
     max_logprobs: int = 0  # 0 = logprobs disabled; -1 = gather all logits for logprobs;
+    # Set by the V1 runner when it consumes [log-prob, rank] from the model.
+    # V2 needs full logits for both ordinary forward and split sampling.
+    return_sampled_token_scores: bool = field(default=False, init=False)
     tensor_capture: TensorCaptureConfig | None = None
     tensor_replacement: TensorReplacementConfig | None = None
     kv_segment_size_buckets: list[int] | None = None

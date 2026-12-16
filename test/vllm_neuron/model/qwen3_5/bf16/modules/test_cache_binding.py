@@ -452,7 +452,13 @@ def test_model_reads_all_recurrent_states_before_compute_and_writes_after(
     ]
 
 
-def test_gdn_prefill_then_decode_updates_only_the_selected_state_page():
+@pytest.mark.parametrize(
+    ("page_dtype", "cold_dtype"),
+    [(torch.int32, torch.bool), (torch.int64, torch.uint8)],
+)
+def test_gdn_prefill_then_decode_updates_only_the_selected_state_page(
+    page_dtype, cold_dtype
+):
     torch.manual_seed(43)
     config = _config([LINEAR_ATTENTION])
     model = model_bf16.Qwen3_5Model(config)
@@ -472,18 +478,18 @@ def test_gdn_prefill_then_decode_updates_only_the_selected_state_page():
     prefill_metadata = {
         "layers.0.linear_attn": {
             "block_table_tensor": torch.tensor([[2]], dtype=torch.int32),
-            "recurrent_state_read_page_ids": torch.tensor([[2]], dtype=torch.int32),
-            "recurrent_state_write_page_ids": torch.tensor([[2]], dtype=torch.int32),
-            "recurrent_state_cold": torch.tensor([True]),
+            "recurrent_state_read_page_ids": torch.tensor([[2]], dtype=page_dtype),
+            "recurrent_state_write_page_ids": torch.tensor([[2]], dtype=page_dtype),
+            "recurrent_state_cold": torch.tensor([True], dtype=cold_dtype),
             "recurrent_state_write_valid_mask": torch.tensor([[True]]),
         }
     }
     decode_metadata = {
         "layers.0.linear_attn": {
             "block_table_tensor": torch.tensor([[2]], dtype=torch.int32),
-            "recurrent_state_read_page_ids": torch.tensor([[2]], dtype=torch.int32),
-            "recurrent_state_write_page_ids": torch.tensor([[2]], dtype=torch.int32),
-            "recurrent_state_cold": torch.tensor([False]),
+            "recurrent_state_read_page_ids": torch.tensor([[2]], dtype=page_dtype),
+            "recurrent_state_write_page_ids": torch.tensor([[2]], dtype=page_dtype),
+            "recurrent_state_cold": torch.tensor([False], dtype=cold_dtype),
             "recurrent_state_write_valid_mask": torch.tensor([[True]]),
         }
     }

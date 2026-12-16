@@ -1275,8 +1275,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise TypeError(
                 "The GDN cold-state mask is not a tensor. Pass a tensor or None."
             )
-        page_ids = page_ids.to(torch.int32)
-        if cold is not None:
+        if page_ids.dtype != torch.int32:
+            page_ids = page_ids.to(torch.int32)
+        if cold is not None and cold.dtype != torch.bool:
             cold = cold.to(torch.bool)
         return self.state_cache_layout, page_ids, cold
 
@@ -1339,7 +1340,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             raise TypeError(
                 "The GDN write page IDs are not a tensor. Pass recurrent write pages."
             )
-        return self.state_cache_layout, page_ids.to(torch.int32), state
+        if page_ids.dtype != torch.int32:
+            page_ids = page_ids.to(torch.int32)
+        return self.state_cache_layout, page_ids, state
 
     def forward(
         self,
